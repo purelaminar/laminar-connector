@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="io.laminarplatform.connector.ConnectorCapabilityManifestTest" tests="15" skipped="0" failures="0" errors="0" timestamp="2026-12-10T04:39:51" hostname="Mobolajis-MacBook-Pro.local" time="1.194">
+  <properties/>
+  <testcase name="connectorRequestingMoreThanDeclaredIsRefusedAtLoad()" classname="io.laminarplatform.connector.ConnectorCapabilityManifestTest" time="0.758"/>
+  <testcase name="connectorWithinItsManifestLoads()" classname="io.laminarplatform.connector.ConnectorCapabilityManifestTest" time="0.002"/>
+  <testcase name="missingManifestIsRefusedOnlyInAirgapMode()" classname="io.laminarplatform.connector.ConnectorCapabilityManifestTest" time="0.002"/>
+  <testcase name="[1] bigtable.BigtableConnector" classname="io.laminarplatform.connector.ConnectorCapabilityManifestTest" time="0.321"/>
+  <testcase name="[2] cassandra.CassandraConnector" classname="io.laminarplatform.connector.ConnectorCapabilityManifestTest" time="0.003"/>
+  <testcase name="[3] cosmosdb.CosmosDBConnector" classname="io.laminarplatform.connector.ConnectorCapabilityManifestTest" time="0.002"/>
+  <testcase name="[4] dynamodb.DynamoDBConnector" classname="io.laminarplatform.connector.ConnectorCapabilityManifestTest" time="0.025"/>
+  <testcase name="[5] ebs.EbsConnector" classname="io.laminarplatform.connector.ConnectorCapabilityManifestTest" time="0.002"/>
+  <testcase name="[6] mongodb.MongoDBConnector" classname="io.laminarplatform.connector.ConnectorCapabilityManifestTest" time="0.009"/>
+  <testcase name="[7] mysql.MySQLConnector" classname="io.laminarplatform.connector.ConnectorCapabilityManifestTest" time="0.003"/>
+  <testcase name="[8] oracle.OracleConnector" classname="io.laminarplatform.connector.ConnectorCapabilityManifestTest" time="0.002"/>
+  <testcase name="[9] postgresql.PostgreSQLConnector" classname="io.laminarplatform.connector.ConnectorCapabilityManifestTest" time="0.034"/>
+  <testcase name="[10] redis.RedisConnector" classname="io.laminarplatform.connector.ConnectorCapabilityManifestTest" time="0.002"/>
+  <testcase name="[11] s3.S3Connector" classname="io.laminarplatform.connector.ConnectorCapabilityManifestTest" time="0.002"/>
+  <testcase name="manifestForAnotherConnectorTypeIsRefused()" classname="io.laminarplatform.connector.ConnectorCapabilityManifestTest" time="0.001"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[WARNING: A Java agent has been loaded dynamically (/Users/mobolajiolawale/.gradle/caches/modules-2/files-2.1/net.bytebuddy/byte-buddy-agent/1.14.10/90ed94ac044ea8953b224304c762316e91fd6b31/byte-buddy-agent-1.14.10.jar)
+WARNING: If a serviceability tool is in use, please run with -XX:+EnableDynamicAgentLoading to hide this warning
+WARNING: If a serviceability tool is not in use, please run with -Djdk.instrument.traceUsage for more information
+WARNING: Dynamic loading of agents will be disallowed by default in a future release
+[Test worker] ERROR io.laminarplatform.connector.ConnectorRegistry - {"event":"connector_manifest_violation","connectorType":"ACME","reason":"requests permissions its manifest does not declare: [op READ_TELEMETRY, remediationAction DROP_TABLE, maxConcurrentOps 50 (manifest declares 10)]"}
+[Test worker] ERROR io.laminarplatform.connector.ConnectorRegistry - {"event":"connector_manifest_violation","connectorType":"ACME","reason":"no capability manifest declared (required in air-gap mode)"}
+[Test worker] ERROR io.laminarplatform.connector.ConnectorRegistry - {"event":"connector_manifest_violation","connectorType":"OTHER","reason":"requests permissions its manifest does not declare: [connectorType OTHER (manifest declares ACME)]"}
+]]></system-err>
+</testsuite>

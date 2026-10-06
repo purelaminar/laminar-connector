@@ -1,0 +1,297 @@
+package io.laminarplatform.connector.bigtable;
+
+import java.io.ByteArrayInputStream;
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+
+import org.apache.commons.lang3.ObjectUtils;
+import org.apache.commons.lang3.StringUtils;
+import org.springframework.stereotype.Component;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.api.gax.core.FixedCredentialsProvider;
+import com.google.api.gax.core.NoCredentialsProvider;
+import com.google.auth.oauth2.GoogleCredentials;
+import com.google.cloud.bigtable.data.v2.BigtableDataClient;
+import com.google.cloud.bigtable.data.v2.BigtableDataSettings;
+import com.google.cloud.bigtable.data.v2.models.Query;
+import com.google.cloud.bigtable.data.v2.models.Row;
+import com.google.cloud.bigtable.data.v2.models.RowCell;
+import com.google.cloud.bigtable.data.v2.models.RowMutation;
+import com.google.cloud.bigtable.data.v2.models.TableId;
+import com.google.protobuf.ByteString;
+
+import io.laminarplatform.connector.aws.AwsClientProvider;
+import io.laminarplatform.connector.LaminarConnector;
+import io.laminarplatform.connector.CapabilitySet;
+import io.laminarplatform.connector.subprocess.ConnectorOp;
+import io.laminarplatform.connector.CapabilityManifest;
+import io.laminarplatform.connector.ConnectorRegistry;
+import io.laminarplatform.connector.CredentialResolver;
+import io.laminarplatform.connector.DispatchParams;
+import io.laminarplatform.connector.HealthStatus;
+import io.laminarplatform.connector.JobStatus;
+import io.laminarplatform.connector.ProbeShape;
+import io.laminarplatform.connector.TelemetrySample;
+import io.laminarplatform.connector.WorkUnitResult;
+import io.laminarplatform.connector.spi.WorkUnitOutcome;
+import io.laminarplatform.connector.spi.WorkUnit;
+import io.laminarplatform.connector.spi.Target;
+import io.laminarplatform.connector.spi.TargetRegistry;
+import jakarta.annotation.PostConstruct;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import software.amazon.awssdk.core.sync.RequestBody;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.GetObjectRequest;
+import software.amazon.awssdk.services.s3.model.PutObjectRequest;
+
+@Slf4j
+@Component
+@RequiredArgsConstructor
+public class BigtableConnector implements LaminarConnector {
+
+    public static final String CONNECTOR_TYPE = "GCP_BIGTABLE";
+    private static final String S3_KEY_PREFIX = "bigtable/";
+
+    private final TargetRegistry targetRegistry;
+    private final CredentialResolver<BigtableCredentials> credentialResolver;
+    private final AwsClientProvider awsClientProvider;
+    private final ConnectorRegistry connectorRegistry;
+    private final ObjectMapper objectMapper;
+
+    private volatile BigtableConnectionConfig lastUsedConfig;
+
+    @PostConstruct
+    void register() {
+        connectorRegistry.register(CONNECTOR_TYPE, this);
+    }
+
+    @Override
+    public CapabilitySet declareCapabilities() {
+        return CapabilitySet.builder()
+                .supportsOutOfBandTelemetry(false)
+                .supportsMultiBottleneckReporting(false)
+                .supportedProbeShapes(List.of(ProbeShape.READ_PROBE))
+                .maxConcurrentOps(50)
+                .sdkMajorVersion(1)
+                .build();
+    }
+
+    static final CapabilityManifest MANIFEST = new CapabilityManifest(CONNECTOR_TYPE,
+            Set.of(ConnectorOp.EXECUTE, ConnectorOp.HEALTH_CHECK),
+            Set.of(ProbeShape.READ_PROBE), Set.of(), 50);
+
+    @Override
+    public CapabilityManifest capabilityManifest() {
+        return MANIFEST;
+    }
+
+    @Override
+    public WorkUnitResult execute(WorkUnit unit, DispatchParams params) {
+        try {
+            return switch (unit.getType()) {
+                case EXPORT -> doExport(unit);
+                case IMPORT -> doImport(unit);
+                case VALIDATE -> doValidate(unit);
+                case REMEDIATE -> WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
+                        .failureReason("BigtableConnector does not support REMEDIATE work units").build();
+                case RIGHTSIZE -> WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
+                        .failureReason("BigtableConnector does not support RIGHTSIZE work units").build();
+                case COPY -> WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
+                        .failureReason("BigtableConnector does not support COPY work units").build();
+                case BOOTSTRAP -> WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
+                        .failureReason("BigtableConnector does not support BOOTSTRAP work units").build();
+            };
+        } catch (RuntimeException | IOException e) {
+            log.error("{} work unit failed for table {} (operation {}): {}",
+                    unit.getType(), unit.getTableName(), unit.getOperationId(), e.getMessage());
+            return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED).failureReason(e.getMessage()).build();
+        }
+    }
+
+    @Override
+    public Optional<TelemetrySample> readTelemetry() {
+        return Optional.empty();
+    }
+
+    @Override
+    public JobStatus queryJobStatus(String jobId) {
+        return JobStatus.UNKNOWN;
+    }
+
+    @Override
+    public HealthStatus healthCheck() {
+        BigtableConnectionConfig config = lastUsedConfig;
+        if (config == null) {
+            return HealthStatus.builder().healthy(true).detail("BigtableConnector: no bound target to health-check yet")
+                    .build();
+        }
+        try (BigtableDataClient client = connect(config)) {
+            client.sampleRowKeys(TableId.of("laminar-healthcheck-probe"));
+            return HealthStatus.builder().healthy(true).detail("Connected to instance " + config.getInstanceId()).build();
+        } catch (RuntimeException e) {
+            return HealthStatus.builder().healthy(false).detail(e.getMessage()).build();
+        }
+    }
+
+    private WorkUnitResult doExport(WorkUnit unit) throws IOException {
+        BigtableConnectionConfig config = resolveConfig(unit.getSourceConnectionRef());
+        String tableId = unit.getTableName();
+        Path dumpFile = Files.createTempFile("laminar-bigtable-export-", ".jsonl");
+        long rowCount = 0;
+        try (BigtableDataClient client = connect(config);
+                BufferedWriter writer = Files.newBufferedWriter(dumpFile, StandardCharsets.UTF_8)) {
+            for (Row row : client.readRows(Query.create(TableId.of(tableId)))) {
+                writer.write(objectMapper.writeValueAsString(toRecord(row)));
+                writer.newLine();
+                rowCount++;
+            }
+        }
+
+        S3Client s3 = awsClientProvider.getStagingS3Client();
+        String key = s3Key(unit);
+        long bytes = Files.size(dumpFile);
+        s3.putObject(PutObjectRequest.builder().bucket(awsClientProvider.getStagingBucket()).key(key).build(),
+                RequestBody.fromFile(dumpFile));
+        Files.deleteIfExists(dumpFile);
+
+        return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS)
+                .exportArn("s3://" + awsClientProvider.getStagingBucket() + "/" + key)
+                .bytesTransferred(bytes)
+                .opsCompleted((int) rowCount)
+                .jobId(Optional.of(key))
+                .build();
+    }
+
+    private WorkUnitResult doImport(WorkUnit unit) throws IOException {
+        BigtableConnectionConfig config = resolveConfig(unit.getDestConnectionRef());
+        String tableId = unit.getTableName();
+        Path stagingFile = Files.createTempFile("laminar-bigtable-import-", ".jsonl");
+
+        S3Client s3 = awsClientProvider.getStagingS3Client();
+        s3.getObject(GetObjectRequest.builder().bucket(awsClientProvider.getStagingBucket()).key(s3Key(unit)).build(),
+                stagingFile);
+
+        long rowCount = 0;
+        try (BigtableDataClient client = connect(config);
+                BufferedReader reader = Files.newBufferedReader(stagingFile, StandardCharsets.UTF_8)) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (StringUtils.isBlank(line)) {
+                    continue;
+                }
+                client.mutateRow(fromRecord(tableId, objectMapper.readValue(line, RowRecord.class)));
+                rowCount++;
+            }
+        } finally {
+            Files.deleteIfExists(stagingFile);
+        }
+        return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS).opsCompleted((int) rowCount).build();
+    }
+
+    private WorkUnitResult doValidate(WorkUnit unit) {
+        long sourceCount = rowCount(resolveConfig(unit.getSourceConnectionRef()), unit.getTableName());
+        long destCount = rowCount(resolveConfig(unit.getDestConnectionRef()), unit.getTableName());
+        return WorkUnitResult.builder()
+                .outcome(WorkUnitOutcome.SUCCESS)
+                .validationMismatch(sourceCount != destCount)
+                .sourceCount(sourceCount)
+                .destCount(destCount)
+                .build();
+    }
+
+    /** Bigtable has no server-side row count, so this is a full-table scan. */
+    private long rowCount(BigtableConnectionConfig config, String tableId) {
+        try (BigtableDataClient client = connect(config)) {
+            long count = 0;
+            for (Row ignored : client.readRows(Query.create(TableId.of(tableId)))) {
+                count++;
+            }
+            return count;
+        }
+    }
+
+    private RowRecord toRecord(Row row) {
+        List<CellRecord> cells = new ArrayList<>();
+        for (RowCell cell : row.getCells()) {
+            cells.add(new CellRecord(cell.getFamily(), base64(cell.getQualifier()), cell.getTimestamp(),
+                    base64(cell.getValue())));
+        }
+        return new RowRecord(base64(row.getKey()), cells);
+    }
+
+    private RowMutation fromRecord(String tableId, RowRecord record) {
+        RowMutation mutation = RowMutation.create(TableId.of(tableId), unbase64(record.rowKey()));
+        for (CellRecord cell : record.cells()) {
+            mutation.setCell(cell.family(), unbase64(cell.qualifier()), cell.timestamp(), unbase64(cell.value()));
+        }
+        return mutation;
+    }
+
+    private String base64(ByteString bytes) {
+        return Base64.getEncoder().encodeToString(bytes.toByteArray());
+    }
+
+    private ByteString unbase64(String encoded) {
+        return ByteString.copyFrom(Base64.getDecoder().decode(encoded));
+    }
+
+    /** Base64 because Bigtable row keys and values are arbitrary bytes. */
+    private record RowRecord(String rowKey, List<CellRecord> cells) {
+    }
+
+    private record CellRecord(String family, String qualifier, long timestamp, String value) {
+    }
+
+    private BigtableDataClient connect(BigtableConnectionConfig config) {
+        lastUsedConfig = config;
+        try {
+            BigtableDataSettings.Builder builder;
+            if (StringUtils.isNotBlank(config.getEmulatorHost())) {
+                builder = BigtableDataSettings.newBuilderForEmulator(config.getEmulatorHost(), config.getEmulatorPort())
+                        .setCredentialsProvider(NoCredentialsProvider.create());
+            } else {
+                BigtableCredentials credentials = credentialResolver.resolve(config.getCredentialRef());
+                GoogleCredentials googleCredentials = GoogleCredentials.fromStream(
+                        new ByteArrayInputStream(credentials.getServiceAccountJson().getBytes(StandardCharsets.UTF_8)));
+                builder = BigtableDataSettings.newBuilder().setCredentialsProvider(FixedCredentialsProvider.create(googleCredentials));
+            }
+            builder.setProjectId(config.getProjectId()).setInstanceId(config.getInstanceId());
+            if (StringUtils.isNotBlank(config.getAppProfileId())) {
+                builder.setAppProfileId(config.getAppProfileId());
+            }
+            return BigtableDataClient.create(builder.build());
+        } catch (IOException e) {
+            throw new IllegalStateException("Unable to create Bigtable client for instance " + config.getInstanceId(), e);
+        }
+    }
+
+    BigtableConnectionConfig resolveConfig(String connectionRef) {
+        Target target = targetRegistry.require(connectionRef);
+        Map<String, String> config = ObjectUtils.defaultIfNull(target.getConnectionConfig(), Map.of());
+        String emulatorPortValue = config.get("emulatorPort");
+        return BigtableConnectionConfig.builder()
+                .projectId(config.get("projectId"))
+                .instanceId(config.get("instanceId"))
+                .appProfileId(config.get("appProfileId"))
+                .credentialRef(target.getCredentialRef())
+                .emulatorHost(config.get("emulatorHost"))
+                .emulatorPort(StringUtils.isNotBlank(emulatorPortValue) ? Integer.parseInt(emulatorPortValue) : 0)
+                .build();
+    }
+
+    private String s3Key(WorkUnit unit) {
+        return S3_KEY_PREFIX + unit.getOperationId() + "/" + unit.getTableName() + ".jsonl";
+    }
+}

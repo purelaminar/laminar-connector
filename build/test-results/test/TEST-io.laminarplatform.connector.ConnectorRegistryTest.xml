@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="io.laminarplatform.connector.ConnectorRegistryTest" tests="4" skipped="0" failures="0" errors="0" timestamp="2026-12-10T04:39:52" hostname="Mobolajis-MacBook-Pro.local" time="0.002">
+  <properties/>
+  <testcase name="registersAndResolvesByExactType()" classname="io.laminarplatform.connector.ConnectorRegistryTest" time="0.0"/>
+  <testcase name="resolutionIsCaseInsensitive()" classname="io.laminarplatform.connector.ConnectorRegistryTest" time="0.0"/>
+  <testcase name="findReturnsEmptyForUnregisteredType()" classname="io.laminarplatform.connector.ConnectorRegistryTest" time="0.001"/>
+  <testcase name="unregisteredTypeThrowsConnectorNotFound()" classname="io.laminarplatform.connector.ConnectorRegistryTest" time="0.0"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>

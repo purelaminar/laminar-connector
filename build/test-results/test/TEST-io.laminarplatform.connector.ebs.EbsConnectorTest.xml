@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="io.laminarplatform.connector.ebs.EbsConnectorTest" tests="5" skipped="0" failures="0" errors="0" timestamp="2026-12-10T04:40:11" hostname="Mobolajis-MacBook-Pro.local" time="0.498">
+  <properties/>
+  <testcase name="testHealthCheck_returnsHealthy()" classname="io.laminarplatform.connector.ebs.EbsConnectorTest" time="0.001"/>
+  <testcase name="testDeclareCapabilities_returnsNonNull()" classname="io.laminarplatform.connector.ebs.EbsConnectorTest" time="0.0"/>
+  <testcase name="testExecuteExport_producesJobId()" classname="io.laminarplatform.connector.ebs.EbsConnectorTest" time="0.496"/>
+  <testcase name="testQueryJobStatus_returnsValidStatus()" classname="io.laminarplatform.connector.ebs.EbsConnectorTest" time="0.0"/>
+  <testcase name="registersItselfUnderEbsConnectorType()" classname="io.laminarplatform.connector.ebs.EbsConnectorTest" time="0.0"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[[Test worker] ERROR io.laminarplatform.connector.ebs.EbsConnector - EXPORT work unit failed for volume (operation op-ebs): The request must contain the parameter AWSAccessKeyId (Service: Ec2, Status Code: 400, Request ID: 593acd3f-9ff6-4023-85d1-fe974b9f8556)
+]]></system-err>
+</testsuite>

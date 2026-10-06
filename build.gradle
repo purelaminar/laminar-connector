@@ -1,0 +1,92 @@
+plugins {
+    id 'java-library'
+    id 'maven-publish'
+    id 'io.freefair.lombok' version '8.4'
+}
+
+group = 'io.laminarplatform'
+version = '0.1.0-SNAPSHOT'
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    api platform('org.springframework.boot:spring-boot-dependencies:3.2.0')
+    api platform('software.amazon.awssdk:bom:2.21.0')
+    api platform('com.google.cloud:libraries-bom:26.43.0')
+
+    // Connectors are plain Spring beans; the host application supplies the context.
+    api 'org.springframework:spring-context'
+    api 'org.springframework.boot:spring-boot-autoconfigure' // @ConditionalOnProperty on credential resolvers
+    api 'org.springframework.vault:spring-vault-core:3.1.1'
+    api 'com.fasterxml.jackson.core:jackson-databind'
+    api 'com.fasterxml.jackson.datatype:jackson-datatype-jsr310'
+    api 'com.fasterxml.jackson.datatype:jackson-datatype-jdk8'
+    api 'jakarta.annotation:jakarta.annotation-api'
+    api 'org.slf4j:slf4j-api'
+    api 'org.apache.commons:commons-lang3:3.13.0'
+
+    api 'software.amazon.awssdk:dynamodb'
+    api 'software.amazon.awssdk:dynamodb-enhanced'
+    api 'software.amazon.awssdk:s3'
+    api 'software.amazon.awssdk:secretsmanager'
+    api 'software.amazon.awssdk:apache-client'
+    api 'software.amazon.awssdk:ec2'
+
+    implementation 'org.postgresql:postgresql:42.7.1'
+    implementation 'mysql:mysql-connector-java:8.0.33'
+    implementation 'org.mongodb:mongodb-driver-sync:4.11.1'
+    implementation 'io.lettuce:lettuce-core:6.3.0.RELEASE'
+    implementation 'com.datastax.oss:java-driver-core:4.17.0'
+    implementation 'com.oracle.database.jdbc:ojdbc11:23.3.0.23.09'
+    implementation 'com.google.cloud:google-cloud-bigtable'
+    implementation 'com.azure:azure-cosmos:4.63.4'
+
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.10.0'
+    testImplementation 'org.assertj:assertj-core'
+    testImplementation 'org.mockito:mockito-core:5.7.0'
+    testImplementation 'org.mockito:mockito-junit-jupiter:5.7.0'
+    testImplementation 'org.awaitility:awaitility:4.2.0'
+    testImplementation platform('org.testcontainers:testcontainers-bom:1.21.4')
+    testImplementation 'org.testcontainers:junit-jupiter'
+    testImplementation 'org.testcontainers:postgresql'
+    testImplementation 'org.testcontainers:mysql'
+    testImplementation 'org.testcontainers:cassandra'
+    testImplementation 'org.testcontainers:mongodb'
+    testImplementation 'org.testcontainers:oracle-xe'
+    testImplementation 'org.testcontainers:gcloud'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+    testRuntimeOnly 'org.slf4j:slf4j-simple'
+}
+
+publishing {
+    publications {
+        mavenJava(MavenPublication) {
+            from components.java
+        }
+    }
+}
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+    withSourcesJar()
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.compilerArgs << '-Xlint:all' << '-Werror'
+}
+
+test {
+    useJUnitPlatform {
+        // Testcontainers tests need a Docker socket: ./gradlew test -PexcludeTestcontainers to skip them.
+        if (project.hasProperty('excludeTestcontainers')) {
+            excludeTags 'testcontainers'
+        }
+    }
+    testLogging {
+        events 'failed'
+        exceptionFormat 'full'
+    }
+}

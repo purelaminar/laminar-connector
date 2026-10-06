@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="io.laminarplatform.connector.postgresql.PostgreSQLConnectorTest" tests="10" skipped="0" failures="0" errors="0" timestamp="2026-12-10T04:40:27" hostname="Mobolajis-MacBook-Pro.local" time="0.01">
+  <properties/>
+  <testcase name="healthCheckWithNoBoundTargetYetIsHealthyPlaceholder()" classname="io.laminarplatform.connector.postgresql.PostgreSQLConnectorTest" time="0.001"/>
+  <testcase name="resolveConfigDefaultsSslModeToVerifyFullWhenNotSpecified()" classname="io.laminarplatform.connector.postgresql.PostgreSQLConnectorTest" time="0.001"/>
+  <testcase name="declaresOutOfBandTelemetryAndBothProbeShapes()" classname="io.laminarplatform.connector.postgresql.PostgreSQLConnectorTest" time="0.0"/>
+  <testcase name="executeRoutesThroughConnectorProcessSupervisorWhenSubprocessIsolationFlagIsEnabled()" classname="io.laminarplatform.connector.postgresql.PostgreSQLConnectorTest" time="0.004"/>
+  <testcase name="executeRemediateRejectsUnsupportedActionWithoutTouchingAnyTarget()" classname="io.laminarplatform.connector.postgresql.PostgreSQLConnectorTest" time="0.001"/>
+  <testcase name="queryJobStatusForNonNumericJobIdIsUnknown()" classname="io.laminarplatform.connector.postgresql.PostgreSQLConnectorTest" time="0.0"/>
+  <testcase name="registersItselfUnderPostgresqlConnectorType()" classname="io.laminarplatform.connector.postgresql.PostgreSQLConnectorTest" time="0.001"/>
+  <testcase name="queryJobStatusForCurrentJvmPidIsRunning()" classname="io.laminarplatform.connector.postgresql.PostgreSQLConnectorTest" time="0.0"/>
+  <testcase name="executeExportFailsCleanlyWhenSourceTargetNotRegistered()" classname="io.laminarplatform.connector.postgresql.PostgreSQLConnectorTest" time="0.0"/>
+  <testcase name="resolveConfigHonorsAnExplicitSslModeOverride()" classname="io.laminarplatform.connector.postgresql.PostgreSQLConnectorTest" time="0.001"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[[Test worker] ERROR io.laminarplatform.connector.postgresql.PostgreSQLConnector - EXPORT work unit failed for table orders (operation op-1): No target found with id unregistered-target
+]]></system-err>
+</testsuite>

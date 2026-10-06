@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="io.laminarplatform.connector.dynamodb.DynamoDBConnectorHarnessTest" tests="4" skipped="0" failures="0" errors="0" timestamp="2026-12-10T04:40:10" hostname="Mobolajis-MacBook-Pro.local" time="0.952">
+  <properties/>
+  <testcase name="testHealthCheck_returnsHealthy()" classname="io.laminarplatform.connector.dynamodb.DynamoDBConnectorHarnessTest" time="0.0"/>
+  <testcase name="testDeclareCapabilities_returnsNonNull()" classname="io.laminarplatform.connector.dynamodb.DynamoDBConnectorHarnessTest" time="0.001"/>
+  <testcase name="testExecuteExport_producesJobId()" classname="io.laminarplatform.connector.dynamodb.DynamoDBConnectorHarnessTest" time="0.951"/>
+  <testcase name="testQueryJobStatus_returnsValidStatus()" classname="io.laminarplatform.connector.dynamodb.DynamoDBConnectorHarnessTest" time="0.0"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[[Test worker] ERROR io.laminarplatform.connector.dynamodb.DynamoDBConnector - EXPORT work unit failed for table orders (operation op-dynamodb): Request is missing Authentication Token (Service: DynamoDb, Status Code: 400, Request ID: OD530FHMDCUAEA0T4677ADVAEFVV4KQNSO5AEMVJF66Q9ASUAAJG)
+]]></system-err>
+</testsuite>

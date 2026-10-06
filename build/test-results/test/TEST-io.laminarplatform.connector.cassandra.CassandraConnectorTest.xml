@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="io.laminarplatform.connector.cassandra.CassandraConnectorTest" tests="7" skipped="0" failures="0" errors="0" timestamp="2026-12-10T04:40:09" hostname="Mobolajis-MacBook-Pro.local" time="0.798">
+  <properties/>
+  <testcase name="testHealthCheck_returnsHealthy()" classname="io.laminarplatform.connector.cassandra.CassandraConnectorTest" time="0.045"/>
+  <testcase name="testDeclareCapabilities_returnsNonNull()" classname="io.laminarplatform.connector.cassandra.CassandraConnectorTest" time="0.001"/>
+  <testcase name="testExecuteExport_producesJobId()" classname="io.laminarplatform.connector.cassandra.CassandraConnectorTest" time="0.748"/>
+  <testcase name="testQueryJobStatus_returnsValidStatus()" classname="io.laminarplatform.connector.cassandra.CassandraConnectorTest" time="0.001"/>
+  <testcase name="resolveConfigDefaultsTlsToTrueWhenNotSpecified()" classname="io.laminarplatform.connector.cassandra.CassandraConnectorTest" time="0.0"/>
+  <testcase name="registersItselfUnderCassandraConnectorType()" classname="io.laminarplatform.connector.cassandra.CassandraConnectorTest" time="0.001"/>
+  <testcase name="resolveConfigHonorsAnExplicitTlsFalseOverride()" classname="io.laminarplatform.connector.cassandra.CassandraConnectorTest" time="0.001"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[[Test worker] INFO tc.cassandra:4.1 - Creating container for image: cassandra:4.1
+[Test worker] INFO tc.cassandra:4.1 - Container cassandra:4.1 is starting: f38294d345b569d14ee13eef5fd2080199861bc76d81f1826088888e435e80b2
+[ducttape-0] ERROR org.testcontainers.cassandra.delegate.CassandraDatabaseDelegate - CQL script execution failed with error: 
+
+Warning: Using a password on the command line interface can be insecure.
+Recommendation: use the credentials file to securely provide the password.
+
+Connection error: ('Unable to connect to any servers', {'127.0.0.1:9042': ConnectionRefusedError(111, "Tried connecting to [('127.0.0.1', 9042)]. Last error: Connection refused")})
+
+[ducttape-0] ERROR org.testcontainers.cassandra.delegate.CassandraDatabaseDelegate - CQL script execution failed with error: 
+
+Warning: Using a password on the command line interface can be insecure.
+Recommendation: use the credentials file to securely provide the password.
+
+Connection error: ('Unable to connect to any servers', {'127.0.0.1:9042': ConnectionRefusedError(111, "Tried connecting to [('127.0.0.1', 9042)]. Last error: Connection refused")})
+
+[ducttape-0] ERROR org.testcontainers.cassandra.delegate.CassandraDatabaseDelegate - CQL script execution failed with error: 
+
+Warning: Using a password on the command line interface can be insecure.
+Recommendation: use the credentials file to securely provide the password.
+
+Connection error: ('Unable to connect to any servers', {'127.0.0.1:9042': ConnectionRefusedError(111, "Tried connecting to [('127.0.0.1', 9042)]. Last error: Connection refused")})
+
+[ducttape-0] ERROR org.testcontainers.cassandra.delegate.CassandraDatabaseDelegate - CQL script execution failed with error: 
+
+Warning: Using a password on the command line interface can be insecure.
+Recommendation: use the credentials file to securely provide the password.
+
+Connection error: ('Unable to connect to any servers', {'127.0.0.1:9042': ConnectionRefusedError(111, "Tried connecting to [('127.0.0.1', 9042)]. Last error: Connection refused")})
+
+[ducttape-0] ERROR org.testcontainers.cassandra.delegate.CassandraDatabaseDelegate - CQL script execution failed with error: 
+
+Warning: Using a password on the command line interface can be insecure.
+Recommendation: use the credentials file to securely provide the password.
+
+Connection error: ('Unable to connect to any servers', {'127.0.0.1:9042': ConnectionRefusedError(111, "Tried connecting to [('127.0.0.1', 9042)]. Last error: Connection refused")})
+
+[ducttape-0] INFO org.testcontainers.cassandra.delegate.CassandraDatabaseDelegate - CQL statement SELECT release_version FROM system.local was applied
+[Test worker] INFO tc.cassandra:4.1 - Container cassandra:4.1 started in PT8.193705S
+]]></system-err>
+</testsuite>

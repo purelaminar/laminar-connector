@@ -1,0 +1,335 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "group": "io.laminarplatform",
+    "module": "laminar-connector",
+    "version": "0.1.0-SNAPSHOT",
+    "attributes": {
+      "org.gradle.status": "integration"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "8.8"
+    }
+  },
+  "variants": [
+    {
+      "name": "apiElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.version": 17,
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-api"
+      },
+      "dependencies": [
+        {
+          "group": "org.springframework.boot",
+          "module": "spring-boot-dependencies",
+          "version": {
+            "requires": "3.2.0"
+          },
+          "attributes": {
+            "org.gradle.category": "platform"
+          },
+          "endorseStrictVersions": true
+        },
+        {
+          "group": "software.amazon.awssdk",
+          "module": "bom",
+          "version": {
+            "requires": "2.21.0"
+          },
+          "attributes": {
+            "org.gradle.category": "platform"
+          },
+          "endorseStrictVersions": true
+        },
+        {
+          "group": "com.google.cloud",
+          "module": "libraries-bom",
+          "version": {
+            "requires": "26.43.0"
+          },
+          "attributes": {
+            "org.gradle.category": "platform"
+          },
+          "endorseStrictVersions": true
+        },
+        {
+          "group": "org.springframework",
+          "module": "spring-context"
+        },
+        {
+          "group": "org.springframework.boot",
+          "module": "spring-boot-autoconfigure"
+        },
+        {
+          "group": "org.springframework.vault",
+          "module": "spring-vault-core",
+          "version": {
+            "requires": "3.1.1"
+          }
+        },
+        {
+          "group": "com.fasterxml.jackson.core",
+          "module": "jackson-databind"
+        },
+        {
+          "group": "com.fasterxml.jackson.datatype",
+          "module": "jackson-datatype-jsr310"
+        },
+        {
+          "group": "com.fasterxml.jackson.datatype",
+          "module": "jackson-datatype-jdk8"
+        },
+        {
+          "group": "jakarta.annotation",
+          "module": "jakarta.annotation-api"
+        },
+        {
+          "group": "org.slf4j",
+          "module": "slf4j-api"
+        },
+        {
+          "group": "org.apache.commons",
+          "module": "commons-lang3",
+          "version": {
+            "requires": "3.13.0"
+          }
+        },
+        {
+          "group": "software.amazon.awssdk",
+          "module": "dynamodb"
+        },
+        {
+          "group": "software.amazon.awssdk",
+          "module": "dynamodb-enhanced"
+        },
+        {
+          "group": "software.amazon.awssdk",
+          "module": "s3"
+        },
+        {
+          "group": "software.amazon.awssdk",
+          "module": "secretsmanager"
+        },
+        {
+          "group": "software.amazon.awssdk",
+          "module": "apache-client"
+        },
+        {
+          "group": "software.amazon.awssdk",
+          "module": "ec2"
+        }
+      ],
+      "files": [
+        {
+          "name": "laminar-connector-0.1.0-SNAPSHOT.jar",
+          "url": "laminar-connector-0.1.0-SNAPSHOT.jar",
+          "size": 302841,
+          "sha512": "a46235d6917ff92164e73d4a8a73ee104c8eaef0e875e64843560745a4cd8a5ae8609ce4631184297bbd35ac57710da97805b0c9ea2e9f775cac0e2e5893082e",
+          "sha256": "a28dc1a53a2b876c9d0e182c17b21d87137ba97744cb5528939d4a539b3503d3",
+          "sha1": "891ab775f722fc64f6001da772a50d7a30e199a1",
+          "md5": "2f415fad536ba99e54f7ed36aa9bc34c"
+        }
+      ]
+    },
+    {
+      "name": "runtimeElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.version": 17,
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-runtime"
+      },
+      "dependencies": [
+        {
+          "group": "org.postgresql",
+          "module": "postgresql",
+          "version": {
+            "requires": "42.7.1"
+          }
+        },
+        {
+          "group": "mysql",
+          "module": "mysql-connector-java",
+          "version": {
+            "requires": "8.0.33"
+          }
+        },
+        {
+          "group": "org.mongodb",
+          "module": "mongodb-driver-sync",
+          "version": {
+            "requires": "4.11.1"
+          }
+        },
+        {
+          "group": "io.lettuce",
+          "module": "lettuce-core",
+          "version": {
+            "requires": "6.3.0.RELEASE"
+          }
+        },
+        {
+          "group": "com.datastax.oss",
+          "module": "java-driver-core",
+          "version": {
+            "requires": "4.17.0"
+          }
+        },
+        {
+          "group": "com.oracle.database.jdbc",
+          "module": "ojdbc11",
+          "version": {
+            "requires": "23.3.0.23.09"
+          }
+        },
+        {
+          "group": "com.google.cloud",
+          "module": "google-cloud-bigtable"
+        },
+        {
+          "group": "com.azure",
+          "module": "azure-cosmos",
+          "version": {
+            "requires": "4.63.4"
+          }
+        },
+        {
+          "group": "org.springframework.boot",
+          "module": "spring-boot-dependencies",
+          "version": {
+            "requires": "3.2.0"
+          },
+          "attributes": {
+            "org.gradle.category": "platform"
+          },
+          "endorseStrictVersions": true
+        },
+        {
+          "group": "software.amazon.awssdk",
+          "module": "bom",
+          "version": {
+            "requires": "2.21.0"
+          },
+          "attributes": {
+            "org.gradle.category": "platform"
+          },
+          "endorseStrictVersions": true
+        },
+        {
+          "group": "com.google.cloud",
+          "module": "libraries-bom",
+          "version": {
+            "requires": "26.43.0"
+          },
+          "attributes": {
+            "org.gradle.category": "platform"
+          },
+          "endorseStrictVersions": true
+        },
+        {
+          "group": "org.springframework",
+          "module": "spring-context"
+        },
+        {
+          "group": "org.springframework.boot",
+          "module": "spring-boot-autoconfigure"
+        },
+        {
+          "group": "org.springframework.vault",
+          "module": "spring-vault-core",
+          "version": {
+            "requires": "3.1.1"
+          }
+        },
+        {
+          "group": "com.fasterxml.jackson.core",
+          "module": "jackson-databind"
+        },
+        {
+          "group": "com.fasterxml.jackson.datatype",
+          "module": "jackson-datatype-jsr310"
+        },
+        {
+          "group": "com.fasterxml.jackson.datatype",
+          "module": "jackson-datatype-jdk8"
+        },
+        {
+          "group": "jakarta.annotation",
+          "module": "jakarta.annotation-api"
+        },
+        {
+          "group": "org.slf4j",
+          "module": "slf4j-api"
+        },
+        {
+          "group": "org.apache.commons",
+          "module": "commons-lang3",
+          "version": {
+            "requires": "3.13.0"
+          }
+        },
+        {
+          "group": "software.amazon.awssdk",
+          "module": "dynamodb"
+        },
+        {
+          "group": "software.amazon.awssdk",
+          "module": "dynamodb-enhanced"
+        },
+        {
+          "group": "software.amazon.awssdk",
+          "module": "s3"
+        },
+        {
+          "group": "software.amazon.awssdk",
+          "module": "secretsmanager"
+        },
+        {
+          "group": "software.amazon.awssdk",
+          "module": "apache-client"
+        },
+        {
+          "group": "software.amazon.awssdk",
+          "module": "ec2"
+        }
+      ],
+      "files": [
+        {
+          "name": "laminar-connector-0.1.0-SNAPSHOT.jar",
+          "url": "laminar-connector-0.1.0-SNAPSHOT.jar",
+          "size": 302841,
+          "sha512": "a46235d6917ff92164e73d4a8a73ee104c8eaef0e875e64843560745a4cd8a5ae8609ce4631184297bbd35ac57710da97805b0c9ea2e9f775cac0e2e5893082e",
+          "sha256": "a28dc1a53a2b876c9d0e182c17b21d87137ba97744cb5528939d4a539b3503d3",
+          "sha1": "891ab775f722fc64f6001da772a50d7a30e199a1",
+          "md5": "2f415fad536ba99e54f7ed36aa9bc34c"
+        }
+      ]
+    },
+    {
+      "name": "sourcesElements",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.usage": "java-runtime"
+      },
+      "files": [
+        {
+          "name": "laminar-connector-0.1.0-SNAPSHOT-sources.jar",
+          "url": "laminar-connector-0.1.0-SNAPSHOT-sources.jar",
+          "size": 103377,
+          "sha512": "a6cfd776313fd76679f9395432fdd9bd32e2627cc29b2e1e75dd31291c17f38bf6390ff7de221ca580c4879dad5d17d871d0a2c6a43ac6f1462330d824c9828b",
+          "sha256": "d78297a05f4c64b820a4d414c3a5dfb50f0b0280189a8b8e7481b95c2f00cc22",
+          "sha1": "2bf4f2549fc6206e8d9ed09a58a91ab7e4e2f3bf",
+          "md5": "e0e54dcfee995c28d5ecac5e3fa39e7e"
+        }
+      ]
+    }
+  ]
+}
