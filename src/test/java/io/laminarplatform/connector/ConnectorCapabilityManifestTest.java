@@ -6,6 +6,8 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import java.lang.reflect.Constructor;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
 
@@ -82,7 +84,7 @@ class ConnectorCapabilityManifestTest {
             "oracle.OracleConnector", "postgresql.PostgreSQLConnector", "redis.RedisConnector", "s3.S3Connector" })
     void builtInConnectorLoadsWithAManifestThatPermitsExactlyWhatItRequests(String name) throws Exception {
         Class<?> type = Class.forName("io.laminarplatform.connector." + name);
-        Constructor<?> ctor = type.getConstructors()[0];
+        Constructor<?> ctor = Arrays.stream(type.getConstructors()).max(Comparator.comparing(Constructor::getParameterCount)).orElseThrow();
         Object[] args = new Object[ctor.getParameterCount()];
         for (int i = 0; i < args.length; i++) {
             args[i] = mock(ctor.getParameterTypes()[i]);

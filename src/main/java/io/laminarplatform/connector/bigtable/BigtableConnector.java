@@ -1,8 +1,8 @@
 package io.laminarplatform.connector.bigtable;
 
-import java.io.ByteArrayInputStream;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -13,10 +13,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-
-import org.apache.commons.lang3.ObjectUtils;
-import org.apache.commons.lang3.StringUtils;
-import org.springframework.stereotype.Component;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.api.gax.core.FixedCredentialsProvider;
@@ -30,27 +26,28 @@ import com.google.cloud.bigtable.data.v2.models.RowCell;
 import com.google.cloud.bigtable.data.v2.models.RowMutation;
 import com.google.cloud.bigtable.data.v2.models.TableId;
 import com.google.protobuf.ByteString;
-
-import io.laminarplatform.connector.aws.AwsClientProvider;
-import io.laminarplatform.connector.LaminarConnector;
-import io.laminarplatform.connector.CapabilitySet;
-import io.laminarplatform.connector.subprocess.ConnectorOp;
 import io.laminarplatform.connector.CapabilityManifest;
+import io.laminarplatform.connector.CapabilitySet;
 import io.laminarplatform.connector.ConnectorRegistry;
+import io.laminarplatform.connector.ContentDigest;
 import io.laminarplatform.connector.CredentialResolver;
 import io.laminarplatform.connector.DispatchParams;
 import io.laminarplatform.connector.HealthStatus;
-import io.laminarplatform.connector.JobStatus;
+import io.laminarplatform.connector.LaminarConnector;
 import io.laminarplatform.connector.ProbeShape;
-import io.laminarplatform.connector.TelemetrySample;
 import io.laminarplatform.connector.WorkUnitResult;
-import io.laminarplatform.connector.spi.WorkUnitOutcome;
-import io.laminarplatform.connector.spi.WorkUnit;
+import io.laminarplatform.connector.aws.AwsClientProvider;
 import io.laminarplatform.connector.spi.Target;
 import io.laminarplatform.connector.spi.TargetRegistry;
+import io.laminarplatform.connector.spi.WorkUnit;
+import io.laminarplatform.connector.spi.WorkUnitOutcome;
+import io.laminarplatform.connector.subprocess.ConnectorOp;
 import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.ObjectUtils;
+import org.apache.commons.lang3.StringUtils;
+import org.springframework.stereotype.Component;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
@@ -68,9 +65,9 @@ public class BigtableConnector implements LaminarConnector {
     private final CredentialResolver<BigtableCredentials> credentialResolver;
     private final AwsClientProvider awsClientProvider;
     private final ConnectorRegistry connectorRegistry;
-    private final ObjectMapper objectMapper;
 
     private volatile BigtableConnectionConfig lastUsedConfig;
+    private final ObjectMapper objectMapper;
 
     @PostConstruct
     void register() {
@@ -80,11 +77,9 @@ public class BigtableConnector implements LaminarConnector {
     @Override
     public CapabilitySet declareCapabilities() {
         return CapabilitySet.builder()
-                .supportsOutOfBandTelemetry(false)
-                .supportsMultiBottleneckReporting(false)
+                .supportsChecksum(true)
                 .supportedProbeShapes(List.of(ProbeShape.READ_PROBE))
                 .maxConcurrentOps(50)
-                .sdkMajorVersion(1)
                 .build();
     }
 
@@ -95,39 +90,6 @@ public class BigtableConnector implements LaminarConnector {
     @Override
     public CapabilityManifest capabilityManifest() {
         return MANIFEST;
-    }
-
-    @Override
-    public WorkUnitResult execute(WorkUnit unit, DispatchParams params) {
-        try {
-            return switch (unit.getType()) {
-                case EXPORT -> doExport(unit);
-                case IMPORT -> doImport(unit);
-                case VALIDATE -> doValidate(unit);
-                case REMEDIATE -> WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
-                        .failureReason("BigtableConnector does not support REMEDIATE work units").build();
-                case RIGHTSIZE -> WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
-                        .failureReason("BigtableConnector does not support RIGHTSIZE work units").build();
-                case COPY -> WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
-                        .failureReason("BigtableConnector does not support COPY work units").build();
-                case BOOTSTRAP -> WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
-                        .failureReason("BigtableConnector does not support BOOTSTRAP work units").build();
-            };
-        } catch (RuntimeException | IOException e) {
-            log.error("{} work unit failed for table {} (operation {}): {}",
-                    unit.getType(), unit.getTableName(), unit.getOperationId(), e.getMessage());
-            return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED).failureReason(e.getMessage()).build();
-        }
-    }
-
-    @Override
-    public Optional<TelemetrySample> readTelemetry() {
-        return Optional.empty();
-    }
-
-    @Override
-    public JobStatus queryJobStatus(String jobId) {
-        return JobStatus.UNKNOWN;
     }
 
     @Override
@@ -143,6 +105,36 @@ public class BigtableConnector implements LaminarConnector {
         } catch (RuntimeException e) {
             return HealthStatus.builder().healthy(false).detail(e.getMessage()).build();
         }
+    }
+
+    @Override
+    public WorkUnitResult execute(WorkUnit unit, DispatchParams params) {
+        try {
+            return switch (unit.getType()) {
+                case EXPORT -> doExport(unit);
+                case IMPORT -> doImport(unit);
+                case VALIDATE -> doValidate(unit);
+                default -> WorkUnitResult.unsupported(CONNECTOR_TYPE, unit);
+            };
+        } catch (RuntimeException | IOException e) {
+            log.error("{} work unit failed for table {} (operation {}): {}",
+                    unit.getType(), unit.getTableName(), unit.getOperationId(), e.getMessage());
+            return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED).failureReason(e.getMessage()).build();
+        }
+    }
+
+    /** Every version of every cell. Bigtable returns them in a fixed order. */
+    private ContentDigest digest(BigtableConnectionConfig config, String tableId) {
+        ContentDigest digest = new ContentDigest();
+        try (BigtableDataClient client = connect(config)) {
+            for (Row row : client.readRows(Query.create(TableId.of(tableId)))) {
+                digest.add(row.getKey().toByteArray());
+                row.getCells().forEach(cell -> digest.add(cell.getFamily()).add(cell.getQualifier().toByteArray())
+                        .add(String.valueOf(cell.getTimestamp())).add(cell.getValue().toByteArray()));
+                digest.endItem();
+            }
+        }
+        return digest;
     }
 
     private WorkUnitResult doExport(WorkUnit unit) throws IOException {
@@ -168,9 +160,9 @@ public class BigtableConnector implements LaminarConnector {
 
         return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS)
                 .exportArn("s3://" + awsClientProvider.getStagingBucket() + "/" + key)
-                .bytesTransferred(bytes)
                 .opsCompleted((int) rowCount)
                 .jobId(Optional.of(key))
+                .bytesTransferred(bytes)
                 .build();
     }
 
@@ -178,6 +170,7 @@ public class BigtableConnector implements LaminarConnector {
         BigtableConnectionConfig config = resolveConfig(unit.getDestConnectionRef());
         String tableId = unit.getTableName();
         Path stagingFile = Files.createTempFile("laminar-bigtable-import-", ".jsonl");
+        Files.delete(stagingFile); // getObject refuses to overwrite a file
 
         S3Client s3 = awsClientProvider.getStagingS3Client();
         s3.getObject(GetObjectRequest.builder().bucket(awsClientProvider.getStagingBucket()).key(s3Key(unit)).build(),
@@ -201,6 +194,10 @@ public class BigtableConnector implements LaminarConnector {
     }
 
     private WorkUnitResult doValidate(WorkUnit unit) {
+        if (unit.isChecksum()) {
+            return WorkUnitResult.compared(digest(resolveConfig(unit.getSourceConnectionRef()), unit.getTableName()),
+                    digest(resolveConfig(unit.getDestConnectionRef()), unit.getTableName()));
+        }
         long sourceCount = rowCount(resolveConfig(unit.getSourceConnectionRef()), unit.getTableName());
         long destCount = rowCount(resolveConfig(unit.getDestConnectionRef()), unit.getTableName());
         return WorkUnitResult.builder()

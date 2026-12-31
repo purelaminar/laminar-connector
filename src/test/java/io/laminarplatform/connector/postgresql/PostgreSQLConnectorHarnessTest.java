@@ -1,9 +1,7 @@
 package io.laminarplatform.connector.postgresql;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
 
 import java.util.Map;
 
@@ -15,6 +13,7 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.utility.DockerImageName;
 
+import io.laminarplatform.connector.CredentialResolver;
 import io.laminarplatform.connector.aws.AwsClientProvider;
 import io.laminarplatform.connector.LaminarConnector;
 import io.laminarplatform.connector.ConnectorRegistry;
@@ -47,8 +46,7 @@ class PostgreSQLConnectorHarnessTest extends ConnectorTestHarness {
     @BeforeEach
     void setUp() {
         TargetRegistry targetRegistry = new TargetRegistry();
-        SecretsManagerCredentialResolver credentialResolver = mock(SecretsManagerCredentialResolver.class);
-        when(credentialResolver.resolve(any())).thenReturn(new PostgreSQLCredentials("postgres", "postgres"));
+        CredentialResolver<PostgreSQLCredentials> credentialResolver = ref -> new PostgreSQLCredentials("postgres", "postgres");
 
         connector = new PostgreSQLConnector(targetRegistry, credentialResolver,
                 new AwsClientProvider(AnonymousCredentialsProvider.create(), AnonymousCredentialsProvider.create(),

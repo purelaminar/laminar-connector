@@ -11,7 +11,9 @@ import io.laminarplatform.connector.aws.AwsClientProvider;
 import io.laminarplatform.connector.LaminarConnector;
 import io.laminarplatform.connector.ConnectorRegistry;
 import io.laminarplatform.connector.ConnectorTestHarness;
+import io.laminarplatform.connector.WorkUnitResult;
 import io.laminarplatform.connector.spi.WorkUnit;
+import io.laminarplatform.connector.spi.WorkUnitOutcome;
 import io.laminarplatform.connector.spi.WorkUnitStatus;
 import io.laminarplatform.connector.spi.WorkUnitType;
 import io.laminarplatform.connector.spi.Target;
@@ -61,5 +63,14 @@ class EbsConnectorTest extends ConnectorTestHarness {
                 "test-staging-bucket", "us-east-1"), registry);
         self.register();
         assertThat(registry.get("EBS")).isSameAs(self);
+    }
+
+    @Test
+    void aChecksumIsRefusedRatherThanPassedOnSizeAlone() {
+        WorkUnitResult result = connector.execute(sampleExportWorkUnit().toBuilder().type(WorkUnitType.VALIDATE).checksum(true).build(), null);
+
+        assertThat(result.getOutcome()).isEqualTo(WorkUnitOutcome.FAILED);
+        assertThat(result.getItemsDiffering()).isNull();
+        assertThat(connector.declareCapabilities().isSupportsChecksum()).isFalse();
     }
 }

@@ -16,6 +16,7 @@ import org.junit.jupiter.api.Test;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.azure.cosmos.CosmosContainer;
 import com.azure.cosmos.models.CosmosItemRequestOptions;
 import com.azure.cosmos.models.CosmosItemResponse;
@@ -23,6 +24,8 @@ import com.azure.cosmos.models.CosmosQueryRequestOptions;
 import com.azure.cosmos.models.PartitionKey;
 import com.azure.cosmos.util.CosmosPagedIterable;
 
+import io.laminarplatform.connector.ContentDigest;
+import io.laminarplatform.connector.CredentialResolver;
 import io.laminarplatform.connector.aws.AwsClientProvider;
 import io.laminarplatform.connector.LaminarConnector;
 import io.laminarplatform.connector.ConnectorRegistry;
@@ -49,8 +52,7 @@ class CosmosDBConnectorTest extends ConnectorTestHarness {
     @BeforeEach
     void setUp() {
         TargetRegistry targetRegistry = new TargetRegistry();
-        SecretsManagerCredentialResolver credentialResolver = mock(SecretsManagerCredentialResolver.class);
-        when(credentialResolver.resolve(any())).thenReturn(new CosmosDBCredentials("unused-mocked-key"));
+        CredentialResolver<CosmosDBCredentials> credentialResolver = ref -> new CosmosDBCredentials("unused-mocked-key");
 
         connector = new CosmosDBConnector(targetRegistry, credentialResolver,
                 new AwsClientProvider(AnonymousCredentialsProvider.create(), AnonymousCredentialsProvider.create(),
@@ -85,7 +87,7 @@ class CosmosDBConnectorTest extends ConnectorTestHarness {
     @Test
     void registersItselfUnderAzureCosmosdbConnectorType() {
         ConnectorRegistry registry = new ConnectorRegistry();
-        CosmosDBConnector self = new CosmosDBConnector(new TargetRegistry(), mock(SecretsManagerCredentialResolver.class),
+        CosmosDBConnector self = new CosmosDBConnector(new TargetRegistry(), ref -> null,
                 new AwsClientProvider(AnonymousCredentialsProvider.create(), AnonymousCredentialsProvider.create(),
                 "test-staging-bucket", "us-east-1"),
                 registry, objectMapper);
@@ -105,7 +107,7 @@ class CosmosDBConnectorTest extends ConnectorTestHarness {
     @Test
     void resolveConfigHonorsAnExplicitPartitionKeyPathOverride() {
         TargetRegistry targetRegistry = new TargetRegistry();
-        CosmosDBConnector isolatedConnector = new CosmosDBConnector(targetRegistry, mock(SecretsManagerCredentialResolver.class),
+        CosmosDBConnector isolatedConnector = new CosmosDBConnector(targetRegistry, ref -> null,
                 new AwsClientProvider(AnonymousCredentialsProvider.create(), AnonymousCredentialsProvider.create(),
                 "test-staging-bucket", "us-east-1"),
                 new ConnectorRegistry(), objectMapper);
@@ -140,7 +142,7 @@ class CosmosDBConnectorTest extends ConnectorTestHarness {
         AwsClientProvider mockedAwsClientProvider = mock(AwsClientProvider.class);
         when(mockedAwsClientProvider.getStagingS3Client()).thenReturn(s3Client);
         CosmosDBConnector mockedConnector = new CosmosDBConnector(new TargetRegistry(),
-                mock(SecretsManagerCredentialResolver.class), mockedAwsClientProvider, new ConnectorRegistry(), objectMapper);
+                ref -> null, mockedAwsClientProvider, new ConnectorRegistry(), objectMapper);
 
         WorkUnit unit = sampleExportWorkUnit();
         var result = mockedConnector.exportFrom(container, unit);
@@ -168,7 +170,7 @@ class CosmosDBConnectorTest extends ConnectorTestHarness {
         AwsClientProvider mockedAwsClientProvider = mock(AwsClientProvider.class);
         when(mockedAwsClientProvider.getStagingS3Client()).thenReturn(s3Client);
         CosmosDBConnector mockedConnector = new CosmosDBConnector(new TargetRegistry(),
-                mock(SecretsManagerCredentialResolver.class), mockedAwsClientProvider, new ConnectorRegistry(), objectMapper);
+                ref -> null, mockedAwsClientProvider, new ConnectorRegistry(), objectMapper);
 
         CosmosContainer container = mock(CosmosContainer.class);
         CosmosItemResponse<JsonNode> upsertResponse = mock(CosmosItemResponse.class);
@@ -209,5 +211,25 @@ class CosmosDBConnectorTest extends ConnectorTestHarness {
         when(iterable.iterator()).thenReturn(List.of(count).iterator());
         when(container.queryItems(any(String.class), any(CosmosQueryRequestOptions.class), org.mockito.ArgumentMatchers.eq(Long.class)))
                 .thenReturn(iterable);
+    }
+
+    @Test
+    void aChecksumIgnoresFieldOrderAndWhatCosmosAddsButNotAChangedValue() throws Exception {
+        ContentDigest original = connector.digest(containing("{\"id\":\"1\",\"o\":{\"a\":1,\"b\":[1,2]},\"_ts\":5,\"_etag\":\"x\"}"));
+
+        assertThat(ContentDigest.differingItems(original,
+                connector.digest(containing("{\"_ts\":9,\"o\":{\"b\":[1,2],\"a\":1},\"id\":\"1\"}")))).isZero();
+        assertThat(ContentDigest.differingItems(original,
+                connector.digest(containing("{\"id\":\"1\",\"o\":{\"a\":1,\"b\":[2,1]}}")))).isEqualTo(1);
+    }
+
+    @SuppressWarnings("unchecked")
+    private CosmosContainer containing(String json) throws Exception {
+        CosmosPagedIterable<ObjectNode> items = mock(CosmosPagedIterable.class);
+        when(items.iterator()).thenReturn(List.of((ObjectNode) objectMapper.readTree(json)).iterator());
+        CosmosContainer container = mock(CosmosContainer.class);
+        when(container.queryItems(any(String.class), any(CosmosQueryRequestOptions.class),
+                org.mockito.ArgumentMatchers.eq(ObjectNode.class))).thenReturn(items);
+        return container;
     }
 }

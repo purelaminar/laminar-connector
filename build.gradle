@@ -6,7 +6,7 @@ plugins {
 
 allprojects {
     group = 'io.laminarplatform'
-    version = '0.2.0'
+    version = '0.3.0'
 
     repositories {
         mavenCentral()
@@ -63,8 +63,9 @@ dependencies {
     api 'software.amazon.awssdk:secretsmanager'
     api 'software.amazon.awssdk:apache-client'
     api 'software.amazon.awssdk:ec2'
+    api 'software.amazon.awssdk:sts'
 
-    implementation 'org.postgresql:postgresql:42.7.1'
+    implementation 'org.postgresql:postgresql:42.7.7'
     implementation 'mysql:mysql-connector-java:8.0.33'
     implementation 'org.mongodb:mongodb-driver-sync:4.11.1'
     implementation 'io.lettuce:lettuce-core:6.3.0.RELEASE'
@@ -84,7 +85,7 @@ dependencies {
     testImplementation 'org.testcontainers:mysql'
     testImplementation 'org.testcontainers:cassandra'
     testImplementation 'org.testcontainers:mongodb'
-    testImplementation 'org.testcontainers:oracle-xe'
+    testImplementation 'org.testcontainers:oracle-free'
     testImplementation 'org.testcontainers:gcloud'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
     testRuntimeOnly 'org.slf4j:slf4j-simple'

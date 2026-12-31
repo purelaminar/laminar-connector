@@ -1,16 +1,19 @@
 package io.laminarplatform.connector;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
-
-import org.apache.commons.lang3.StringUtils;
-import org.springframework.stereotype.Component;
+import java.util.stream.Collectors;
 
 import io.laminarplatform.connector.support.StructuredLog;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.StringUtils;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Component;
 
 @Slf4j
 @Component
@@ -29,28 +32,33 @@ public class ConnectorRegistry {
      * public demo sets it to DYNAMODB: that connector's clients all point at the sandbox, while the
      * others connect wherever a visitor's target says. Blank allows every type.
      */
-    @org.springframework.beans.factory.annotation.Autowired
-    public ConnectorRegistry(@org.springframework.beans.factory.annotation.Value("${laminar.connectors.allowed:}") String allowed,
-            @org.springframework.beans.factory.annotation.Value("${laminar.deployment.airgap:false}") boolean airgap) {
+    @Autowired
+    public ConnectorRegistry(@Value("${laminar.connectors.allowed:}") String allowed,
+            @Value("${laminar.deployment.airgap:false}") boolean airgap) {
         this.airgap = airgap;
-        this.allowed = java.util.Arrays.stream(StringUtils.split(StringUtils.defaultString(allowed), ','))
-                .map(this::normalize).filter(StringUtils::isNotBlank).collect(java.util.stream.Collectors.toUnmodifiableSet());
+        this.allowed = Arrays.stream(StringUtils.split(StringUtils.defaultString(allowed), ','))
+                .map(this::normalize).filter(StringUtils::isNotBlank).collect(Collectors.toUnmodifiableSet());
     }
 
     public void register(String connectorType, LaminarConnector connector) {
         String type = normalize(connectorType);
-        if (!allowed.isEmpty() && !allowed.contains(type)) {
+        if (!allows(type)) {
             return;
         }
         checkManifest(type, connector);
         connectors.put(type, connector);
     }
 
+    public boolean allows(String connectorType) {
+        return allowed.isEmpty() || allowed.contains(normalize(connectorType));
+    }
+
     /**
      * Refuses a connector whose capabilities ask for more than its manifest grants, or, in air-gap
      * mode, one with no manifest at all.
      */
-    private void checkManifest(String type, LaminarConnector connector) {
+    public void checkManifest(String connectorType, LaminarConnector connector) {
+        String type = normalize(connectorType);
         CapabilityManifest declared = connector.capabilityManifest();
         if (declared == null) {
             if (airgap) {

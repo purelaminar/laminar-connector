@@ -1,8 +1,8 @@
 package io.laminarplatform.connector.cosmosdb;
 
-import java.io.IOException;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -10,10 +10,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-
-import org.apache.commons.lang3.ObjectUtils;
-import org.apache.commons.lang3.StringUtils;
-import org.springframework.stereotype.Component;
 
 import com.azure.cosmos.ConsistencyLevel;
 import com.azure.cosmos.CosmosClient;
@@ -25,27 +21,30 @@ import com.azure.cosmos.models.PartitionKey;
 import com.azure.cosmos.util.CosmosPagedIterable;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-
-import io.laminarplatform.connector.aws.AwsClientProvider;
-import io.laminarplatform.connector.LaminarConnector;
-import io.laminarplatform.connector.CapabilitySet;
-import io.laminarplatform.connector.subprocess.ConnectorOp;
+import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.laminarplatform.connector.CapabilityManifest;
+import io.laminarplatform.connector.CapabilitySet;
 import io.laminarplatform.connector.ConnectorRegistry;
+import io.laminarplatform.connector.ContentDigest;
 import io.laminarplatform.connector.CredentialResolver;
 import io.laminarplatform.connector.DispatchParams;
 import io.laminarplatform.connector.HealthStatus;
-import io.laminarplatform.connector.JobStatus;
+import io.laminarplatform.connector.LaminarConnector;
 import io.laminarplatform.connector.ProbeShape;
-import io.laminarplatform.connector.TelemetrySample;
 import io.laminarplatform.connector.WorkUnitResult;
-import io.laminarplatform.connector.spi.WorkUnitOutcome;
-import io.laminarplatform.connector.spi.WorkUnit;
+import io.laminarplatform.connector.aws.AwsClientProvider;
 import io.laminarplatform.connector.spi.Target;
 import io.laminarplatform.connector.spi.TargetRegistry;
+import io.laminarplatform.connector.spi.WorkUnit;
+import io.laminarplatform.connector.spi.WorkUnitOutcome;
+import io.laminarplatform.connector.subprocess.ConnectorOp;
 import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.ObjectUtils;
+import org.apache.commons.lang3.StringUtils;
+import org.springframework.stereotype.Component;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
@@ -61,13 +60,17 @@ public class CosmosDBConnector implements LaminarConnector {
     private static final String COUNT_QUERY = "SELECT VALUE COUNT(1) FROM c";
     private static final String SELECT_ALL_QUERY = "SELECT * FROM c";
 
+    /** Set by Cosmos DB itself, so they differ between containers. */
+    private static final List<String> SYSTEM_FIELDS = List.of("_rid", "_self", "_etag", "_attachments", "_ts");
+    private static final ObjectMapper SORTED_JSON = new ObjectMapper().enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);
+
     private final TargetRegistry targetRegistry;
     private final CredentialResolver<CosmosDBCredentials> credentialResolver;
     private final AwsClientProvider awsClientProvider;
     private final ConnectorRegistry connectorRegistry;
-    private final ObjectMapper objectMapper;
 
     private volatile CosmosDBConnectionConfig lastUsedConfig;
+    private final ObjectMapper objectMapper;
 
     @PostConstruct
     void register() {
@@ -77,11 +80,9 @@ public class CosmosDBConnector implements LaminarConnector {
     @Override
     public CapabilitySet declareCapabilities() {
         return CapabilitySet.builder()
-                .supportsOutOfBandTelemetry(false)
-                .supportsMultiBottleneckReporting(false)
+                .supportsChecksum(true)
                 .supportedProbeShapes(List.of(ProbeShape.READ_PROBE))
                 .maxConcurrentOps(50)
-                .sdkMajorVersion(1)
                 .build();
     }
 
@@ -92,39 +93,6 @@ public class CosmosDBConnector implements LaminarConnector {
     @Override
     public CapabilityManifest capabilityManifest() {
         return MANIFEST;
-    }
-
-    @Override
-    public WorkUnitResult execute(WorkUnit unit, DispatchParams params) {
-        try {
-            return switch (unit.getType()) {
-                case EXPORT -> doExport(unit);
-                case IMPORT -> doImport(unit);
-                case VALIDATE -> doValidate(unit);
-                case REMEDIATE -> WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
-                        .failureReason("CosmosDBConnector does not support REMEDIATE work units").build();
-                case RIGHTSIZE -> WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
-                        .failureReason("CosmosDBConnector does not support RIGHTSIZE work units").build();
-                case COPY -> WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
-                        .failureReason("CosmosDBConnector does not support COPY work units").build();
-                case BOOTSTRAP -> WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
-                        .failureReason("CosmosDBConnector does not support BOOTSTRAP work units").build();
-            };
-        } catch (RuntimeException | IOException e) {
-            log.error("{} work unit failed for container {} (operation {}): {}",
-                    unit.getType(), unit.getTableName(), unit.getOperationId(), e.getMessage());
-            return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED).failureReason(e.getMessage()).build();
-        }
-    }
-
-    @Override
-    public Optional<TelemetrySample> readTelemetry() {
-        return Optional.empty();
-    }
-
-    @Override
-    public JobStatus queryJobStatus(String jobId) {
-        return JobStatus.UNKNOWN;
     }
 
     @Override
@@ -142,6 +110,22 @@ public class CosmosDBConnector implements LaminarConnector {
         }
     }
 
+    @Override
+    public WorkUnitResult execute(WorkUnit unit, DispatchParams params) {
+        try {
+            return switch (unit.getType()) {
+                case EXPORT -> doExport(unit);
+                case IMPORT -> doImport(unit);
+                case VALIDATE -> doValidate(unit);
+                default -> WorkUnitResult.unsupported(CONNECTOR_TYPE, unit);
+            };
+        } catch (RuntimeException | IOException e) {
+            log.error("{} work unit failed for container {} (operation {}): {}",
+                    unit.getType(), unit.getTableName(), unit.getOperationId(), e.getMessage());
+            return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED).failureReason(e.getMessage()).build();
+        }
+    }
+
     private WorkUnitResult doExport(WorkUnit unit) throws IOException {
         CosmosDBConnectionConfig config = resolveConfig(unit.getSourceConnectionRef());
         try (CosmosClient client = buildClient(config)) {
@@ -156,12 +140,13 @@ public class CosmosDBConnector implements LaminarConnector {
         }
     }
 
-    private WorkUnitResult doValidate(WorkUnit unit) {
+    private WorkUnitResult doValidate(WorkUnit unit) throws IOException {
         CosmosDBConnectionConfig sourceConfig = resolveConfig(unit.getSourceConnectionRef());
         CosmosDBConnectionConfig destConfig = resolveConfig(unit.getDestConnectionRef());
         try (CosmosClient sourceClient = buildClient(sourceConfig); CosmosClient destClient = buildClient(destConfig)) {
-            return validateBetween(container(sourceClient, sourceConfig, unit.getTableName()),
-                    container(destClient, destConfig, unit.getTableName()));
+            CosmosContainer source = container(sourceClient, sourceConfig, unit.getTableName());
+            CosmosContainer dest = container(destClient, destConfig, unit.getTableName());
+            return unit.isChecksum() ? WorkUnitResult.compared(digest(source), digest(dest)) : validateBetween(source, dest);
         }
     }
 
@@ -186,15 +171,16 @@ public class CosmosDBConnector implements LaminarConnector {
 
         return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS)
                 .exportArn("s3://" + awsClientProvider.getStagingBucket() + "/" + key)
-                .bytesTransferred(bytes)
                 .opsCompleted((int) itemCount)
                 .jobId(Optional.of(key))
+                .bytesTransferred(bytes)
                 .build();
     }
 
     /** Cosmos partition-key paths such as "/id" are valid JSON Pointers. */
     WorkUnitResult importInto(CosmosContainer container, CosmosDBConnectionConfig config, WorkUnit unit) throws IOException {
         Path stagingFile = Files.createTempFile("laminar-cosmosdb-import-", ".jsonl");
+        Files.delete(stagingFile); // getObject refuses to overwrite a file
         S3Client s3 = awsClientProvider.getStagingS3Client();
         s3.getObject(GetObjectRequest.builder().bucket(awsClientProvider.getStagingBucket()).key(s3Key(unit)).build(),
                 stagingFile);
@@ -215,6 +201,15 @@ public class CosmosDBConnector implements LaminarConnector {
             Files.deleteIfExists(stagingFile);
         }
         return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS).opsCompleted((int) itemCount).build();
+    }
+
+    ContentDigest digest(CosmosContainer container) throws IOException {
+        ContentDigest digest = new ContentDigest();
+        for (ObjectNode item : container.queryItems(SELECT_ALL_QUERY, new CosmosQueryRequestOptions(), ObjectNode.class)) {
+            item.remove(SYSTEM_FIELDS);
+            digest.add(SORTED_JSON.writeValueAsString(SORTED_JSON.treeToValue(item, Object.class))).endItem();
+        }
+        return digest;
     }
 
     WorkUnitResult validateBetween(CosmosContainer sourceContainer, CosmosContainer destContainer) {

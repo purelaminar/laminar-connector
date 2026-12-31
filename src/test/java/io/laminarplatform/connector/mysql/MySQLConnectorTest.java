@@ -1,9 +1,6 @@
 package io.laminarplatform.connector.mysql;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
@@ -12,6 +9,7 @@ import org.testcontainers.containers.MySQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
+import io.laminarplatform.connector.CredentialResolver;
 import io.laminarplatform.connector.aws.AwsClientProvider;
 import io.laminarplatform.connector.LaminarConnector;
 import io.laminarplatform.connector.ConnectorRegistry;
@@ -42,8 +40,7 @@ class MySQLConnectorTest extends ConnectorTestHarness {
     @BeforeEach
     void setUp() {
         targetRegistry = new TargetRegistry();
-        SecretsManagerCredentialResolver credentialResolver = mock(SecretsManagerCredentialResolver.class);
-        when(credentialResolver.resolve(any())).thenReturn(new MySQLCredentials(MYSQL.getUsername(), MYSQL.getPassword()));
+        CredentialResolver<MySQLCredentials> credentialResolver = ref -> new MySQLCredentials(MYSQL.getUsername(), MYSQL.getPassword());
 
         connector = new MySQLConnector(targetRegistry, credentialResolver,
                 new AwsClientProvider(AnonymousCredentialsProvider.create(), AnonymousCredentialsProvider.create(),
@@ -81,7 +78,7 @@ class MySQLConnectorTest extends ConnectorTestHarness {
     @Test
     void registersItselfUnderMysqlConnectorType() {
         ConnectorRegistry registry = new ConnectorRegistry();
-        MySQLConnector self = new MySQLConnector(targetRegistry, mock(SecretsManagerCredentialResolver.class),
+        MySQLConnector self = new MySQLConnector(targetRegistry, ref -> null,
                 new AwsClientProvider(AnonymousCredentialsProvider.create(), AnonymousCredentialsProvider.create(),
                 "test-staging-bucket", "us-east-1"), registry);
         self.register();

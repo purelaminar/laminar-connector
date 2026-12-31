@@ -1,36 +1,36 @@
 package io.laminarplatform.connector.s3;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
 import java.util.Map;
-import java.util.Optional;
-import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.Set;
 
-import org.apache.commons.lang3.ObjectUtils;
-import org.springframework.stereotype.Component;
-
-import io.laminarplatform.connector.aws.AwsClientProvider;
-import io.laminarplatform.connector.LaminarConnector;
-import io.laminarplatform.connector.CapabilitySet;
-import io.laminarplatform.connector.subprocess.ConnectorOp;
 import io.laminarplatform.connector.CapabilityManifest;
+import io.laminarplatform.connector.CapabilitySet;
 import io.laminarplatform.connector.ConnectorRegistry;
+import io.laminarplatform.connector.ContentDigest;
 import io.laminarplatform.connector.DispatchParams;
 import io.laminarplatform.connector.HealthStatus;
-import io.laminarplatform.connector.JobStatus;
+import io.laminarplatform.connector.LaminarConnector;
 import io.laminarplatform.connector.ProbeShape;
 import io.laminarplatform.connector.RemediationAction;
 import io.laminarplatform.connector.ReversibilityTier;
-import io.laminarplatform.connector.TelemetrySample;
 import io.laminarplatform.connector.WorkUnitResult;
-import io.laminarplatform.connector.spi.WorkUnitOutcome;
-import io.laminarplatform.connector.spi.WorkUnit;
+import io.laminarplatform.connector.aws.AwsClientProvider;
 import io.laminarplatform.connector.spi.Target;
 import io.laminarplatform.connector.spi.TargetRegistry;
+import io.laminarplatform.connector.spi.WorkUnit;
+import io.laminarplatform.connector.spi.WorkUnitOutcome;
+import io.laminarplatform.connector.subprocess.ConnectorOp;
 import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.ObjectUtils;
+import org.springframework.stereotype.Component;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.AbortIncompleteMultipartUpload;
@@ -56,10 +56,7 @@ public class S3Connector implements LaminarConnector {
     private final AwsClientProvider awsClientProvider;
     private final ConnectorRegistry connectorRegistry;
 
-    private final Map<String, JobStatus> jobStatuses = new ConcurrentHashMap<>();
-
-    private volatile String lastBucket;
-    private volatile Region lastRegion;
+    private volatile BucketRef lastBucket;
 
     @PostConstruct
     void register() {
@@ -69,11 +66,9 @@ public class S3Connector implements LaminarConnector {
     @Override
     public CapabilitySet declareCapabilities() {
         return CapabilitySet.builder()
-                .supportsOutOfBandTelemetry(false)
-                .supportsMultiBottleneckReporting(false)
+                .supportsChecksum(true)
                 .supportedProbeShapes(List.of(ProbeShape.READ_PROBE))
                 .maxConcurrentOps(100)
-                .sdkMajorVersion(1)
                 .supportedRemediationActions(List.of(
                         RemediationAction.builder().actionName(LIFECYCLE_POLICY_UPDATE_ACTION).tier(ReversibilityTier.TIER_1).build()))
                 .build();
@@ -89,6 +84,20 @@ public class S3Connector implements LaminarConnector {
     }
 
     @Override
+    public HealthStatus healthCheck() {
+        BucketRef last = lastBucket;
+        if (last == null) {
+            return HealthStatus.builder().healthy(true).detail("S3Connector: no bucket used yet").build();
+        }
+        try {
+            awsClientProvider.getDestinationS3Client(last.region, last.role).headBucket(b -> b.bucket(last.bucket));
+            return HealthStatus.builder().healthy(true).detail("Connected to bucket " + last.bucket).build();
+        } catch (S3Exception e) {
+            return HealthStatus.builder().healthy(false).detail(e.getMessage()).build();
+        }
+    }
+
+    @Override
     public WorkUnitResult execute(WorkUnit unit, DispatchParams params) {
         try {
             return switch (unit.getType()) {
@@ -96,10 +105,7 @@ public class S3Connector implements LaminarConnector {
                 case IMPORT -> doImport(unit);
                 case VALIDATE -> doValidate(unit);
                 case REMEDIATE -> doRemediate(unit);
-                case RIGHTSIZE -> unsupportedRightsize();
-                case COPY -> WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
-                        .failureReason("S3Connector does not support COPY work units").build();
-                case BOOTSTRAP -> unsupportedBootstrap();
+                default -> WorkUnitResult.unsupported(CONNECTOR_TYPE, unit);
             };
         } catch (RuntimeException e) {
             log.error("{} work unit failed for key {} (operation {}): {}",
@@ -108,57 +114,26 @@ public class S3Connector implements LaminarConnector {
         }
     }
 
-    @Override
-    public Optional<TelemetrySample> readTelemetry() {
-        return Optional.empty();
-    }
-
-    @Override
-    public JobStatus queryJobStatus(String jobId) {
-        return jobStatuses.getOrDefault(jobId, JobStatus.UNKNOWN);
-    }
-
-    @Override
-    public HealthStatus healthCheck() {
-        String bucket = lastBucket;
-        Region region = lastRegion;
-        if (bucket == null || region == null) {
-            return HealthStatus.builder().healthy(true).detail("S3Connector: no bound target to health-check yet").build();
-        }
-        try {
-            awsClientProvider.getSourceS3Client(region).headBucket(b -> b.bucket(bucket));
-            return HealthStatus.builder().healthy(true).detail("Connected to bucket " + bucket).build();
-        } catch (S3Exception e) {
-            return HealthStatus.builder().healthy(false).detail(e.getMessage()).build();
-        }
-    }
-
     private WorkUnitResult doExport(WorkUnit unit) {
         BucketRef source = resolveBucket(unit.getSourceConnectionRef());
         BucketRef dest = resolveBucket(unit.getDestConnectionRef());
-        lastBucket = dest.bucket;
-        lastRegion = dest.region;
+        lastBucket = dest;
         String key = unit.getTableName();
 
-        S3Client sourceClient = awsClientProvider.getSourceS3Client(source.region);
-        S3Client destClient = awsClientProvider.getDestinationS3Client(dest.region);
+        S3Client sourceClient = awsClientProvider.getSourceS3Client(source.region, source.role);
+        S3Client destClient = awsClientProvider.getDestinationS3Client(dest.region, dest.role);
         try {
             sourceClient.copyObject(CopyObjectRequest.builder()
                     .sourceBucket(source.bucket).sourceKey(key)
                     .destinationBucket(dest.bucket).destinationKey(key)
                     .build());
             HeadObjectResponse head = destClient.headObject(HeadObjectRequest.builder().bucket(dest.bucket).key(key).build());
-            String jobId = UUID.randomUUID().toString();
-            jobStatuses.put(jobId, JobStatus.COMPLETED);
             return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS)
                     .exportArn("s3://" + dest.bucket + "/" + key)
-                    .bytesTransferred(head.contentLength())
-                    .jobId(Optional.of(jobId)).build();
+                    .bytesTransferred(head.contentLength()).build();
         } catch (S3Exception e) {
-            String jobId = UUID.randomUUID().toString();
-            jobStatuses.put(jobId, JobStatus.FAILED);
             return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
-                    .failureReason(e.getMessage()).jobId(Optional.of(jobId)).build();
+                    .failureReason(e.getMessage()).build();
         }
     }
 
@@ -166,7 +141,7 @@ public class S3Connector implements LaminarConnector {
         BucketRef dest = resolveBucket(unit.getDestConnectionRef());
         String key = unit.getTableName();
         try {
-            awsClientProvider.getDestinationS3Client(dest.region)
+            awsClientProvider.getDestinationS3Client(dest.region, dest.role)
                     .headObject(HeadObjectRequest.builder().bucket(dest.bucket).key(key).build());
             return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS).build();
         } catch (S3Exception e) {
@@ -179,9 +154,13 @@ public class S3Connector implements LaminarConnector {
         BucketRef source = resolveBucket(unit.getSourceConnectionRef());
         BucketRef dest = resolveBucket(unit.getDestConnectionRef());
         String key = unit.getTableName();
+        if (unit.isChecksum()) {
+            return WorkUnitResult.compared(digest(awsClientProvider.getSourceS3Client(source.region, source.role), source.bucket, key),
+                    digest(awsClientProvider.getDestinationS3Client(dest.region, dest.role), dest.bucket, key));
+        }
 
-        long sourceSize = headContentLength(awsClientProvider.getSourceS3Client(source.region), source.bucket, key);
-        long destSize = headContentLength(awsClientProvider.getDestinationS3Client(dest.region), dest.bucket, key);
+        long sourceSize = headContentLength(awsClientProvider.getSourceS3Client(source.region, source.role), source.bucket, key);
+        long destSize = headContentLength(awsClientProvider.getDestinationS3Client(dest.region, dest.role), dest.bucket, key);
         return WorkUnitResult.builder()
                 .outcome(WorkUnitOutcome.SUCCESS)
                 .validationMismatch(sourceSize != destSize)
@@ -190,7 +169,7 @@ public class S3Connector implements LaminarConnector {
                 .build();
     }
 
-    /** Aborts incomplete multipart uploads after 7 days. Completed objects are untouched. */
+    /** Aborts incomplete multipart uploads after 7 days. Completed objects and the bucket's own rules are untouched. */
     private WorkUnitResult doRemediate(WorkUnit unit) {
         if (!LIFECYCLE_POLICY_UPDATE_ACTION.equals(unit.getAction())) {
             return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
@@ -204,16 +183,52 @@ public class S3Connector implements LaminarConnector {
                     .filter(LifecycleRuleFilter.builder().prefix("").build())
                     .abortIncompleteMultipartUpload(AbortIncompleteMultipartUpload.builder().daysAfterInitiation(7).build())
                     .build();
-            awsClientProvider.getDestinationS3Client(dest.region).putBucketLifecycleConfiguration(
+            S3Client s3 = awsClientProvider.getDestinationS3Client(dest.region, dest.role);
+            // The put replaces the bucket's whole configuration, so send its other rules back too.
+            List<LifecycleRule> rules = new ArrayList<>(existingLifecycleRules(s3, dest.bucket));
+            rules.removeIf(r -> rule.id().equals(r.id()));
+            rules.add(rule);
+            s3.putBucketLifecycleConfiguration(
                     PutBucketLifecycleConfigurationRequest.builder()
                             .bucket(dest.bucket)
-                            .lifecycleConfiguration(BucketLifecycleConfiguration.builder().rules(rule).build())
+                            .lifecycleConfiguration(BucketLifecycleConfiguration.builder().rules(rules).build())
                             .build());
             log.info("LIFECYCLE_POLICY_UPDATE applied abort-incomplete-multipart-upload rule to {}", dest.bucket);
-            return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS).opsCompleted(1).build();
+            return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS).build();
         } catch (S3Exception e) {
             return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED).failureReason(e.getMessage()).build();
         }
+    }
+
+    private static List<LifecycleRule> existingLifecycleRules(S3Client s3, String bucket) {
+        try {
+            return s3.getBucketLifecycleConfiguration(b -> b.bucket(bucket)).rules();
+        } catch (S3Exception e) {
+            if (e.statusCode() == 404) { // NoSuchLifecycleConfiguration
+                return List.of();
+            }
+            throw e;
+        }
+    }
+
+    /** Reads the object: an ETag also depends on the part sizes it was uploaded with, so a good copy can have another. */
+    private static ContentDigest digest(S3Client client, String bucket, String key) {
+        try (InputStream object = client.getObject(b -> b.bucket(bucket).key(key))) {
+            ContentDigest digest = new ContentDigest();
+            digest.add(sha256(object)).endItem();
+            return digest;
+        } catch (IOException | NoSuchAlgorithmException e) {
+            throw new IllegalStateException("Reading " + key + " from " + bucket + " failed: " + e.getMessage(), e);
+        }
+    }
+
+    private static byte[] sha256(InputStream object) throws IOException, NoSuchAlgorithmException {
+        MessageDigest sha256 = MessageDigest.getInstance("SHA-256");
+        byte[] buffer = new byte[64 * 1024];
+        for (int read = object.read(buffer); read >= 0; read = object.read(buffer)) {
+            sha256.update(buffer, 0, read);
+        }
+        return sha256.digest();
     }
 
     private long headContentLength(S3Client client, String bucket, String key) {
@@ -227,19 +242,9 @@ public class S3Connector implements LaminarConnector {
     private BucketRef resolveBucket(String connectionRef) {
         Target target = targetRegistry.require(connectionRef);
         Map<String, String> config = ObjectUtils.defaultIfNull(target.getConnectionConfig(), Map.of());
-        return new BucketRef(config.get("bucket"), Region.of(config.get("region")));
+        return new BucketRef(config.get("bucket"), Region.of(config.get("region")), awsClientProvider.roleFor(target));
     }
 
-    private record BucketRef(String bucket, Region region) {
-    }
-
-    private WorkUnitResult unsupportedRightsize() {
-        return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
-                .failureReason("S3Connector does not support RIGHTSIZE work units").build();
-    }
-
-    private WorkUnitResult unsupportedBootstrap() {
-        return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
-                .failureReason("S3Connector does not support BOOTSTRAP work units").build();
+    private record BucketRef(String bucket, Region region, AwsClientProvider.TenantRole role) {
     }
 }

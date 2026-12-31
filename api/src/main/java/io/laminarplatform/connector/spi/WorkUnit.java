@@ -9,7 +9,7 @@ import lombok.extern.jackson.Jacksonized;
 
 @Getter
 @Setter
-@Builder
+@Builder(toBuilder = true)
 @Jacksonized
 public class WorkUnit {
 
@@ -26,6 +26,9 @@ public class WorkUnit {
     private final String action;
 
     private final Double newCapacity;
+
+    /** For VALIDATE: read both sides in full and compare contents, not only counts. */
+    private final boolean checksum;
 
     private volatile WorkUnitStatus status;
     private volatile String exportArn;

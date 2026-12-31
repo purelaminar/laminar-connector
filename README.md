@@ -14,9 +14,31 @@ Pre-Print Research paper: https://www.papermark.com/view/cmxind3nv0003ju07jmgk6s
 
 Amazon DynamoDB, Amazon S3, Amazon EBS, PostgreSQL, MySQL, Oracle, MongoDB, Cassandra, Redis, Azure Cosmos DB and Google Bigtable.
 
+| Engine | Moves data by |
+|---|---|
+| DynamoDB, PostgreSQL, MySQL, MongoDB | Direct copy, or export and import |
+| Oracle, Cassandra, Redis | Direct copy |
+| S3, EBS, Bigtable, Cosmos DB | Export and import |
+
+- **SQL databases and DynamoDB:** the destination table must already exist. MongoDB creates its collection.
+- **Oracle:** table names are matched exactly, so usually upper case.
+- **Cassandra:** counter tables and static columns are refused.
+- **Redis:** the table name is a key prefix, or `*` for every key. Redis Cluster is refused.
+- **DynamoDB:** an export returns as soon as AWS accepts it. Check `queryJobStatus` before importing.
+
 An operation a connector doesn't support returns `WorkUnitOutcome.FAILED` with a `failureReason`. It never throws.
 
-Exports are staged in an S3 bucket you configure, under `<engine>/<operationId>/<table>`, and imports read them back from there. Validation compares the source and destination; for databases it compares row or item counts.
+Exports are staged in an S3 bucket you configure, under `<engine>/<operationId>/<table>`, and imports read them back from there. Protect that bucket: `psql` and `mysql` run shell commands they find in a dump, so whoever can write a dump, including the source server, can run commands on the machine that imports it. Import only from servers and buckets you trust, or build the connector without a staging provider (`new PostgreSQLConnector(targets, credentials, registry)`), which leaves direct copy only.
+
+## Validation
+
+A `VALIDATE` work unit compares row or item counts, which is quick but misses a row whose contents changed. Set `checksum(true)` on it to read both sides in full and compare every value. `itemsDiffering` is then 0 if they match, and otherwise a lower bound on how many items differ; it is `null` when only counts were compared.
+
+- Run it once writes have stopped. Anything written meanwhile shows up as a difference.
+- It reads everything: on DynamoDB with consistent reads, at twice the usual read cost.
+- Values are compared as the same engine returns them, so both sides need the same column types.
+- Not compared: Cassandra write times and expiry, and when a Redis key expires (only whether it does).
+- S3 compares one object. EBS cannot do it; `CapabilitySet.supportsChecksum` tells you which connectors can.
 
 ## Requirements
 
@@ -32,7 +54,7 @@ There's no published artifact yet. Build from source:
 ```sh
 ./gradlew build                          # compile + full test suite (needs Docker)
 ./gradlew test -PexcludeTestcontainers   # unit tests only, no Docker
-./gradlew publishToMavenLocal            # installs both artifacts below, version 0.2.0
+./gradlew publishToMavenLocal            # installs both artifacts below, version 0.3.0
 ```
 
 | Artifact | What it is |
@@ -45,7 +67,7 @@ There's no published artifact yet. Build from source:
 | Type | Package | What it is |
 |---|---|---|
 | `LaminarConnector` | `connector` | The interface every connector implements. |
-| `WorkUnit` | `connector.spi` | One unit of work: `type` (`EXPORT`, `IMPORT`, `VALIDATE`, `COPY`, `REMEDIATE`, `RIGHTSIZE`, `BOOTSTRAP`), `tableName`, `operationId`, `sourceConnectionRef`, `destConnectionRef`, and for remediation an `action`. |
+| `WorkUnit` | `connector.spi` | One unit of work: `type` (`EXPORT`, `IMPORT`, `VALIDATE`, `COPY`, `REMEDIATE`, `RIGHTSIZE`, `BOOTSTRAP`), `tableName`, `operationId`, `sourceConnectionRef`, `destConnectionRef`, for remediation an `action`, and for validation `checksum`. |
 | `DispatchParams` | `connector` | How to run it: `concurrency`, `issueRateOpsPerSec`, `leaseTimeout`, and for `COPY` a `rateController` plus an optional `resumeAfter` cursor and `cursorListener` for checkpointing. |
 | `WorkUnitResult` | `connector` | `outcome` (`SUCCESS`, `FAILED`, `THROTTLED`, `LEASE_EXPIRED`), counts, latencies, `throttleSignalReceived`, `failureReason`. |
 | `Target` / `TargetRegistry` | `connector.spi` | A named endpoint: `connectorType`, a `connectionConfig` map and a `credentialRef`. Work units refer to targets by id. |
@@ -73,22 +95,11 @@ targets.register(Target.builder()
         .credentialRef("prod/orders-dst")
         .build());
 
-// Use the bundled Secrets Manager or Vault resolver, or any lambda.
 CredentialResolver<PostgreSQLCredentials> credentials =
         ref -> new PostgreSQLCredentials(System.getenv("PGUSER"), System.getenv("PGPASSWORD"));
 
-AwsClientProvider aws = new AwsClientProvider(
-        DefaultCredentialsProvider.create(), DefaultCredentialsProvider.create(),
-        "my-staging-bucket", "us-east-1");
-
-ObjectMapper json = new ObjectMapper().registerModule(new JavaTimeModule()).registerModule(new Jdk8Module());
-ConnectorProcessSupervisor supervisor = new ConnectorProcessSupervisor(
-        new ConnectorSandbox("512M", "200%"), json, "/tmp", "my-staging-bucket", "us-east-1");
-
 ConnectorRegistry registry = new ConnectorRegistry();
-FeatureFlags flags = (flag, subject) -> false;
-registry.register("POSTGRESQL",
-        new PostgreSQLConnector(targets, credentials, aws, registry, flags, supervisor));
+registry.register("POSTGRESQL", new PostgreSQLConnector(targets, credentials, registry));
 
 WorkUnit unit = WorkUnit.builder()
         .workUnitId(UUID.randomUUID().toString())
@@ -116,6 +127,7 @@ Connectors are ordinary Spring `@Component`s. They only need `spring-context`, n
 - `AwsCredentialsProvider` beans named `sourceAwsCredentials` and `destinationAwsCredentials`
 - `FeatureFlags`
 - `ObjectMapper`
+- `VaultTemplate`, only if a secret is read from Vault
 
 `TargetRegistry` is provided with no tenant scoping. Replace it with `new TargetRegistry(currentTenantSupplier)` to make each tenant see only its own targets.
 
@@ -123,7 +135,8 @@ Connectors are ordinary Spring `@Component`s. They only need `spring-context`, n
 |---|---|---|
 | `laminar.aws.staging-bucket` / `staging-region` | none | S3 bucket where exports are staged |
 | `laminar.aws.dynamodb-endpoint` | AWS | Point DynamoDB clients elsewhere, e.g. DynamoDB Local |
-| `laminar.vault.enabled` | `false` | `false` resolves credentials from AWS Secrets Manager; `true` from HashiCorp Vault |
+| `laminar.aws.tenant-role-required` | `false` | `true` refuses an AWS target that has no `roleArn` |
+| `laminar.vault.enabled` | `false` | `false` resolves credentials from AWS Secrets Manager; `true` from HashiCorp Vault. PostgreSQL ignores it and uses Vault for each credential the `vault-credential-resolver` feature flag is on for |
 | `laminar.vault.kv-backend` | `secret` | Vault KV mount |
 | `laminar.connectors.allowed` | all | Comma-separated type keys to register; others are skipped |
 
@@ -134,16 +147,18 @@ Connectors are ordinary Spring `@Component`s. They only need `spring-context`, n
 | PostgreSQL | `host`, `port` (5432), `database`, `sslMode` (`verify-full`) |
 | MySQL | `host`, `port`, `database`, `sslMode`, `enabledTlsProtocols` |
 | MongoDB | `host`, `port`, `database`, `authSource`, `tls` |
-| Oracle | `host`, `port`, `serviceName`, `protocol` |
-| Cassandra | `contactPoint`, `port`, `localDatacenter`, `dataDirectory`, `tls` |
-| Redis | `host`, `port`, `tls`, `rdbFilePath` |
-| S3 | `bucket`, `region` |
-| EBS | `volumeId`, `region` |
+| Oracle | `host`, `port` (1521), `serviceName`, `protocol` (`tcps`, or `tcp` for no TLS) |
+| Cassandra | `contactPoint`, `port` (9042), `localDatacenter`, `keyspace`, `tls` (on unless `false`) |
+| Redis | `host`, `port` (6379), `database` (0), `tls` (on unless `false`) |
+| S3 | `bucket`, `region`, `roleArn` |
+| EBS | `volumeId`, `region`, `roleArn` |
 | Cosmos DB | `endpoint`, `database`, `partitionKeyPath` |
 | Bigtable | `projectId`, `instanceId`, `appProfileId`, `emulatorHost`, `emulatorPort` |
-| DynamoDB | none. The table name comes from the work unit and the region from the AWS client. |
+| DynamoDB | `region`, `roleArn`. A work unit can also name a region, such as `us-east-1`, in place of a target. |
 
-Bundled credential resolvers read a secret with `username` and `password` fields. Secrets Manager reads the secret named by `credentialRef`. Vault reads that path under the KV mount.
+`roleArn` is a role to assume in the account that owns the resource, with the target's tenant id as the external id. Without it the connector uses its own AWS credentials.
+
+Under Spring, `CredentialConfig` provides a credential resolver for every engine. It reads the secret named by `credentialRef` from Secrets Manager, or that path under the Vault KV mount, and expects a JSON object with `username` and `password` (`serviceAccountJson` for Bigtable, `accountKey` for Cosmos DB; Redis may leave out `username`). To resolve one another way, declare your own resolver as `@Primary`.
 
 ## Adaptive copy
 
@@ -194,7 +209,8 @@ public class AcmeConnector implements LaminarConnector {
         Map<String, Object> login = credentials.resolve(source.getCredentialRef());
         return switch (unit.getType()) {
             // case COPY -> copy the table; AdaptiveBatchPump writes the batches at the speed params asks for
-            // case VALIDATE -> set sourceCount and destCount
+            // case VALIDATE -> set sourceCount and destCount; if unit.isChecksum(), return
+            //                  WorkUnitResult.compared with a ContentDigest of each side
             default -> WorkUnitResult.unsupported("ACME_DB", unit);
         };
     }
@@ -202,7 +218,7 @@ public class AcmeConnector implements LaminarConnector {
 ```
 
 For `ITEM_COPY`, Laminar sends each table a `COPY` work unit and then a `VALIDATE`. For `EXPORT_IMPORT` it sends
-`EXPORT`, `IMPORT` and `VALIDATE`. Return `FAILED` with a `failureReason` for anything you did not do.
+`EXPORT`, `IMPORT` and `VALIDATE`. Declare `supportsChecksum(true)` only if you handle `checksum`. Return `FAILED` with a `failureReason` for anything you did not do.
 
 **Running it in Laminar.** Laminar runs on this same API, so a connector built against it can be installed from
 Laminar's marketplace once the operator has reviewed and signed it. Ship one jar with your own libraries inside

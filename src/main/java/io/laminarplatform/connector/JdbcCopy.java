@@ -2,12 +2,16 @@ package io.laminarplatform.connector;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.sql.Blob;
+import java.sql.Clob;
 import java.sql.Connection;
-import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.Types;
+import java.time.LocalTime;
+import java.time.OffsetTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
@@ -15,6 +19,9 @@ import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
+
+import io.laminarplatform.connector.AdaptiveBatchPump;
+import io.laminarplatform.connector.RateController;
 
 /**
  * COPY for SQL targets: streams every row of a source table and writes it to the same table on
@@ -40,9 +47,18 @@ public final class JdbcCopy {
      * size estimate (one row, two columns; the table name is its only parameter). skipDuplicates
      * ends the INSERT so a row whose key is already there is skipped, which lets an interrupted
      * copy be run again; %1$s is the first column, quoted. It relies on the destination's primary
-     * or unique key: without one, a rerun inserts the rows again.
+     * or unique key: without one, a rerun inserts the rows again. A database with no
+     * such clause sets duplicateKeyError instead, the vendor code of a duplicate key: its rows go as
+     * a JDBC batch of one-row INSERTs, and rows failing with that code are skipped. Otherwise it is 0.
      */
-    public record Dialect(char quote, int fetchSize, String describeSql, String skipDuplicates) {
+    public record Dialect(char quote, int fetchSize, String describeSql, String skipDuplicates, int duplicateKeyError) {
+        public Dialect(char quote, int fetchSize, String describeSql, String skipDuplicates) {
+            this(quote, fetchSize, describeSql, skipDuplicates, 0);
+        }
+
+        boolean oneRowInserts() {
+            return duplicateKeyError != 0;
+        }
     }
 
     public static final int BATCH_ROWS = 100;
@@ -56,15 +72,20 @@ public final class JdbcCopy {
         if (table == null || table.isBlank()) {
             throw new IllegalArgumentException("table name is required");
         }
-        String q = String.valueOf(dialect.quote());
         List<String> parts = new ArrayList<>();
         for (String part : table.split("\\.", -1)) {
             if (part.isEmpty()) {
                 throw new IllegalArgumentException("invalid table name: " + table);
             }
-            parts.add(q + part.replace(q, q + q) + q);
+            parts.add(quoteName(dialect, part));
         }
         return String.join(".", parts);
+    }
+
+    /** Quotes one name; a dot in it is part of the name. */
+    static String quoteName(Dialect dialect, String name) {
+        String q = String.valueOf(dialect.quote());
+        return q + name.replace(q, q + q) + q;
     }
 
     /** The unqualified table name, as the catalogue stores it. */
@@ -84,7 +105,7 @@ public final class JdbcCopy {
         List<Connection> opened = Collections.synchronizedList(new ArrayList<>());
         try (Connection src = source.open()) {
             describe(src, dialect, table, controller);
-            String key = singleColumnPrimaryKey(src, table);
+            String key = singleColumnPrimaryKey(src, dialect, table);
             boolean resume = key != null && resumeAfter != null;
             String select = "SELECT * FROM " + quoted
                     + (resume ? " WHERE " + quote(dialect, key) + " > ?" : "")
@@ -100,20 +121,27 @@ public final class JdbcCopy {
                     ResultSetMetaData meta = rows.getMetaData();
                     int columns = meta.getColumnCount();
                     List<String> names = new ArrayList<>();
+                    int[] types = new int[columns];
                     int keyIndex = -1;
                     for (int i = 1; i <= columns; i++) {
                         names.add(quote(dialect, meta.getColumnName(i)));
+                        types[i - 1] = meta.getColumnType(i);
                         if (meta.getColumnName(i).equalsIgnoreCase(key)) {
                             keyIndex = i - 1;
                         }
                     }
                     int k = keyIndex;
-                    String insertPrefix = "INSERT INTO " + quoted + " (" + String.join(", ", names) + ") VALUES ";
+                    String into = "INTO " + quoted + " (" + String.join(", ", names) + ") VALUES ";
                     String rowPlaceholders = "(" + String.join(", ", Collections.nCopies(columns, "?")) + ")";
-                    String insertSuffix = String.format(dialect.skipDuplicates(), names.get(0));
-                    return AdaptiveBatchPump.run(new RowIterator(rows, columns), BATCH_ROWS,
-                            batch -> insert(borrow(pool, opened, dest), pool, insertPrefix, rowPlaceholders, insertSuffix, batch),
-                            controller, MAX_ATTEMPTS_PER_BATCH,
+                    AdaptiveBatchPump.BatchWriter<Object[]> writer;
+                    if (dialect.oneRowInserts()) {
+                        String sql = "INSERT " + into + rowPlaceholders;
+                        writer = batch -> insertEach(borrow(pool, opened, dest), pool, dialect, sql, types, batch);
+                    } else {
+                        String suffix = String.format(dialect.skipDuplicates(), names.get(0));
+                        writer = batch -> insert(borrow(pool, opened, dest), pool, "INSERT " + into, rowPlaceholders, suffix, batch);
+                    }
+                    return AdaptiveBatchPump.run(new RowIterator(rows, meta), BATCH_ROWS, writer, controller, MAX_ATTEMPTS_PER_BATCH,
                             k < 0 ? null : row -> encodeKey(row[k]), cursorListener);
                 }
             } finally {
@@ -132,21 +160,17 @@ public final class JdbcCopy {
         }
     }
 
-    /** The table's primary key column, or null unless it has exactly one (and the name is unambiguous). */
-    static String singleColumnPrimaryKey(Connection src, String table) throws SQLException {
+    /** The primary key column, or null if the key has several columns, is missing, or the name is ambiguous. */
+    private static String singleColumnPrimaryKey(Connection src, Dialect dialect, String table) throws SQLException {
         int dot = table.lastIndexOf('.');
         String qualifier = dot < 0 ? null : table.substring(0, dot);
-        DatabaseMetaData meta = src.getMetaData();
-        // PostgreSQL reads the schema argument, MySQL the catalog (its database).
-        try (ResultSet keys = meta.getPrimaryKeys(qualifier != null ? qualifier : src.getCatalog(), qualifier,
+        // Oracle treats a missing schema as every schema.
+        String schema = qualifier == null && dialect.oneRowInserts() ? src.getSchema() : qualifier;
+        // PostgreSQL and Oracle read the schema argument, MySQL the catalog (its database).
+        try (ResultSet keys = src.getMetaData().getPrimaryKeys(qualifier != null ? qualifier : src.getCatalog(), schema,
                 bareName(table))) {
-            String column = null;
-            int found = 0;
-            while (keys.next()) {
-                column = keys.getString("COLUMN_NAME");
-                found++;
-            }
-            return found == 1 ? column : null;
+            String key = keys.next() ? keys.getString("COLUMN_NAME") : null;
+            return keys.next() ? null : key;
         }
     }
 
@@ -224,15 +248,76 @@ public final class JdbcCopy {
         }
     }
 
+    private static List<Object[]> insertEach(Connection c, ConcurrentLinkedQueue<Connection> pool, Dialect dialect,
+            String sql, int[] types, List<Object[]> batch) {
+        try (PreparedStatement insert = c.prepareStatement(sql)) {
+            c.setAutoCommit(false);
+            for (Object[] row : batch) {
+                bind(insert, types, row);
+                insert.addBatch();
+            }
+            try {
+                insert.executeBatch();
+            } catch (SQLException e) {
+                if (e.getErrorCode() != dialect.duplicateKeyError()) {
+                    throw e;
+                }
+                c.rollback();
+                insert.clearBatch();
+                insertSkippingDuplicates(insert, dialect, types, batch);
+            }
+            c.commit();
+            pool.add(c);
+            return List.of();
+        } catch (SQLException e) {
+            // The connection may be broken; it is closed with the rest at the end, not reused.
+            throw new IllegalStateException("INSERT of " + batch.size() + " rows failed: " + e.getMessage(), e);
+        }
+    }
+
+    // shortcut: one round trip per row, so re-copying rows already there is slow; use MERGE if reruns get long
+    private static void insertSkippingDuplicates(PreparedStatement insert, Dialect dialect, int[] types,
+            List<Object[]> batch) throws SQLException {
+        for (Object[] row : batch) {
+            bind(insert, types, row);
+            try {
+                insert.executeUpdate();
+            } catch (SQLException e) {
+                if (e.getErrorCode() != dialect.duplicateKeyError()) {
+                    throw e;
+                }
+            }
+        }
+    }
+
+    private static void bind(PreparedStatement insert, int[] types, Object[] row) throws SQLException {
+        for (int i = 0; i < row.length; i++) {
+            boolean national = types[i] == Types.NCHAR || types[i] == Types.NVARCHAR || types[i] == Types.NCLOB;
+            if (national && row[i] instanceof String text) {
+                insert.setNString(i + 1, text); // setObject would lose characters outside the database's charset
+            } else {
+                insert.setObject(i + 1, row[i]);
+            }
+        }
+    }
+
     /** Reads rows on demand; AdaptiveBatchPump already serializes access to its source. */
     private static final class RowIterator implements Iterator<Object[]> {
         private final ResultSet rows;
-        private final int columns;
+        private final Class<?>[] timeTypes;
         private Boolean ready;
 
-        RowIterator(ResultSet rows, int columns) {
+        RowIterator(ResultSet rows, ResultSetMetaData meta) throws SQLException {
             this.rows = rows;
-            this.columns = columns;
+            this.timeTypes = new Class<?>[meta.getColumnCount()];
+            for (int i = 0; i < timeTypes.length; i++) {
+                // The default for these, java.sql.Time, drops microseconds.
+                if ("timetz".equalsIgnoreCase(meta.getColumnTypeName(i + 1))) {
+                    timeTypes[i] = OffsetTime.class;
+                } else if (meta.getColumnType(i + 1) == Types.TIME) {
+                    timeTypes[i] = LocalTime.class;
+                }
+            }
         }
 
         @Override
@@ -252,16 +337,30 @@ public final class JdbcCopy {
             if (!hasNext()) {
                 throw new NoSuchElementException();
             }
-            Object[] row = new Object[columns];
+            Object[] row = new Object[timeTypes.length];
             try {
-                for (int i = 0; i < columns; i++) {
-                    row[i] = rows.getObject(i + 1);
+                for (int i = 0; i < row.length; i++) {
+                    row[i] = timeTypes[i] == null ? detached(rows.getObject(i + 1)) : rows.getObject(i + 1, timeTypes[i]);
                 }
             } catch (SQLException e) {
                 throw new IllegalStateException("Reading the source failed: " + e.getMessage(), e);
             }
             ready = null;
             return row;
+        }
+
+        /** The value in a form another connection accepts: a large object only works on the one it came from. */
+        private static Object detached(Object value) throws SQLException {
+            if (value instanceof Clob clob) {
+                return clob.getSubString(1, Math.toIntExact(clob.length()));
+            }
+            if (value instanceof Blob blob) {
+                return blob.getBytes(1, Math.toIntExact(blob.length()));
+            }
+            if (value instanceof BigInteger integer) {
+                return new BigDecimal(integer); // MySQL's driver would send an unsigned BIGINT as a signed one
+            }
+            return value;
         }
     }
 }

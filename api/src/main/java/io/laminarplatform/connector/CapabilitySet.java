@@ -12,6 +12,8 @@ public class CapabilitySet {
     /** The modes this connector can run. Laminar uses the first when a migration names none. */
     @Builder.Default
     List<MigrationMode> migrationModes = List.of(MigrationMode.EXPORT_IMPORT);
+    /** Whether a VALIDATE with checksum set compares contents. */
+    boolean supportsChecksum;
     boolean supportsOutOfBandTelemetry;
     boolean supportsMultiBottleneckReporting;
     List<ProbeShape> supportedProbeShapes;

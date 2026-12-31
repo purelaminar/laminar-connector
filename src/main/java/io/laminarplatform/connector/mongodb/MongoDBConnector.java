@@ -1,66 +1,67 @@
 package io.laminarplatform.connector.mongodb;
 
 import java.io.IOException;
-import java.util.Set;
+import java.net.URLEncoder;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Stream;
-
-import org.apache.commons.lang3.ObjectUtils;
-import org.apache.commons.lang3.StringUtils;
-import org.springframework.stereotype.Component;
 
 import com.mongodb.MongoBulkWriteException;
 import com.mongodb.MongoException;
 import com.mongodb.bulk.BulkWriteError;
 import com.mongodb.client.MongoClient;
+import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoCursor;
+import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.Filters;
 import com.mongodb.client.model.InsertManyOptions;
 import com.mongodb.client.model.Sorts;
-import com.mongodb.client.MongoClients;
-import com.mongodb.client.MongoDatabase;
-import org.bson.BsonDocument;
-import org.bson.BsonValue;
-import org.bson.Document;
-import org.bson.conversions.Bson;
-import org.bson.json.JsonMode;
-import org.bson.json.JsonWriterSettings;
-
-import io.laminarplatform.connector.aws.AwsClientProvider;
 import io.laminarplatform.connector.AdaptiveBatchPump;
-import io.laminarplatform.connector.RateController;
-import io.laminarplatform.connector.LaminarConnector;
-import io.laminarplatform.connector.CapabilitySet;
-import io.laminarplatform.connector.subprocess.ConnectorOp;
 import io.laminarplatform.connector.CapabilityManifest;
+import io.laminarplatform.connector.CapabilitySet;
 import io.laminarplatform.connector.ConnectorRegistry;
+import io.laminarplatform.connector.ContentDigest;
 import io.laminarplatform.connector.CredentialResolver;
 import io.laminarplatform.connector.DispatchParams;
 import io.laminarplatform.connector.HealthStatus;
 import io.laminarplatform.connector.JobStatus;
+import io.laminarplatform.connector.LaminarConnector;
 import io.laminarplatform.connector.ProbeShape;
+import io.laminarplatform.connector.RateController;
 import io.laminarplatform.connector.RemediationAction;
 import io.laminarplatform.connector.ReversibilityTier;
 import io.laminarplatform.connector.TelemetrySample;
 import io.laminarplatform.connector.WorkUnitResult;
+import io.laminarplatform.connector.aws.AwsClientProvider;
 import io.laminarplatform.connector.spi.MigrationMode;
-import io.laminarplatform.connector.spi.WorkUnitOutcome;
-import io.laminarplatform.connector.spi.WorkUnit;
 import io.laminarplatform.connector.spi.Target;
 import io.laminarplatform.connector.spi.TargetRegistry;
+import io.laminarplatform.connector.spi.WorkUnit;
+import io.laminarplatform.connector.spi.WorkUnitOutcome;
+import io.laminarplatform.connector.subprocess.ConnectorOp;
 import jakarta.annotation.PostConstruct;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.ObjectUtils;
+import org.apache.commons.lang3.StringUtils;
+import org.bson.BsonDocument;
+import org.bson.BsonValue;
+import org.bson.Document;
+import org.bson.RawBsonDocument;
+import org.bson.conversions.Bson;
+import org.bson.json.JsonMode;
+import org.bson.json.JsonWriterSettings;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Component;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
@@ -68,7 +69,6 @@ import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 
 @Slf4j
 @Component
-@RequiredArgsConstructor
 public class MongoDBConnector implements LaminarConnector {
 
     public static final String CONNECTOR_TYPE = "MONGODB";
@@ -85,10 +85,26 @@ public class MongoDBConnector implements LaminarConnector {
 
     private final TargetRegistry targetRegistry;
     private final CredentialResolver<MongoDBCredentials> credentialResolver;
+    /** Null means no EXPORT and IMPORT. */
     private final AwsClientProvider awsClientProvider;
     private final ConnectorRegistry connectorRegistry;
 
     private volatile MongoDBConnectionConfig lastUsedConfig;
+
+    /** Item copy only. */
+    public MongoDBConnector(TargetRegistry targetRegistry, CredentialResolver<MongoDBCredentials> credentialResolver,
+            ConnectorRegistry connectorRegistry) {
+        this(targetRegistry, credentialResolver, null, connectorRegistry);
+    }
+
+    @Autowired
+    public MongoDBConnector(TargetRegistry targetRegistry, CredentialResolver<MongoDBCredentials> credentialResolver,
+            AwsClientProvider awsClientProvider, ConnectorRegistry connectorRegistry) {
+        this.targetRegistry = targetRegistry;
+        this.credentialResolver = credentialResolver;
+        this.awsClientProvider = awsClientProvider;
+        this.connectorRegistry = connectorRegistry;
+    }
 
     @PostConstruct
     void register() {
@@ -98,12 +114,13 @@ public class MongoDBConnector implements LaminarConnector {
     @Override
     public CapabilitySet declareCapabilities() {
         return CapabilitySet.builder()
-                .migrationModes(List.of(MigrationMode.EXPORT_IMPORT, MigrationMode.ITEM_COPY))
+                .supportsChecksum(true)
                 .supportsOutOfBandTelemetry(true)
-                .supportsMultiBottleneckReporting(false)
+                .migrationModes(awsClientProvider == null
+                        ? List.of(MigrationMode.ITEM_COPY)
+                        : List.of(MigrationMode.EXPORT_IMPORT, MigrationMode.ITEM_COPY))
                 .supportedProbeShapes(List.of(ProbeShape.READ_PROBE))
                 .maxConcurrentOps(20)
-                .sdkMajorVersion(1)
                 .supportedRemediationActions(List.of(
                         // TIER_2: stepping down a primary triggers an election and can't be undone,
                         // so it needs a PolicyEngine grant.
@@ -118,25 +135,6 @@ public class MongoDBConnector implements LaminarConnector {
     @Override
     public CapabilityManifest capabilityManifest() {
         return MANIFEST;
-    }
-
-    @Override
-    public WorkUnitResult execute(WorkUnit unit, DispatchParams params) {
-        try {
-            return switch (unit.getType()) {
-                case EXPORT -> doExport(unit);
-                case IMPORT -> doImport(unit);
-                case VALIDATE -> doValidate(unit);
-                case REMEDIATE -> doRemediate(unit);
-                case RIGHTSIZE -> unsupportedRightsize();
-                case COPY -> doCopy(unit, params);
-                case BOOTSTRAP -> unsupportedBootstrap();
-            };
-        } catch (RuntimeException e) {
-            log.error("{} work unit failed for collection {} (operation {}): {}",
-                    unit.getType(), unit.getTableName(), unit.getOperationId(), e.getMessage());
-            return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED).failureReason(e.getMessage()).build();
-        }
     }
 
     @Override
@@ -164,16 +162,18 @@ public class MongoDBConnector implements LaminarConnector {
         }
     }
 
+    private Date optimeOf(List<Document> members, String stateStr) {
+        return members.stream()
+                .filter(m -> stateStr.equals(m.getString("stateStr")))
+                .findFirst()
+                .map(m -> m.getDate("optimeDate"))
+                .orElse(null);
+    }
+
+    /** A job id is the process id of mongodump or mongorestore. */
     @Override
     public JobStatus queryJobStatus(String jobId) {
-        try {
-            long pid = Long.parseLong(jobId);
-            return ProcessHandle.of(pid)
-                    .map(handle -> handle.isAlive() ? JobStatus.RUNNING : JobStatus.COMPLETED)
-                    .orElse(JobStatus.UNKNOWN);
-        } catch (NumberFormatException e) {
-            return JobStatus.UNKNOWN;
-        }
+        return JobStatus.ofProcess(jobId);
     }
 
     @Override
@@ -194,7 +194,6 @@ public class MongoDBConnector implements LaminarConnector {
     private WorkUnitResult doExport(WorkUnit unit) {
         MongoDBConnectionConfig config = resolveConfig(unit.getSourceConnectionRef());
         MongoDBCredentials credentials = credentialResolver.resolve(config.getCredentialRef());
-        lastUsedConfig = config;
 
         try {
             Path dumpDir = Files.createTempDirectory("laminar-mongodump-");
@@ -231,7 +230,6 @@ public class MongoDBConnector implements LaminarConnector {
     private WorkUnitResult doImport(WorkUnit unit) {
         MongoDBConnectionConfig config = resolveConfig(unit.getDestConnectionRef());
         MongoDBCredentials credentials = credentialResolver.resolve(config.getCredentialRef());
-        lastUsedConfig = config;
 
         try {
             Path restoreDir = Files.createTempDirectory("laminar-mongorestore-");
@@ -263,7 +261,67 @@ public class MongoDBConnector implements LaminarConnector {
         }
     }
 
+    private String s3Prefix(WorkUnit unit) {
+        return S3_KEY_PREFIX + unit.getOperationId() + "/" + unit.getTableName() + "/";
+    }
+
+    private void uploadDirectory(S3Client s3, Path dir, WorkUnit unit) throws IOException {
+        try (Stream<Path> files = Files.walk(dir)) {
+            for (Path file : files.filter(Files::isRegularFile).toList()) {
+                String key = s3Prefix(unit) + dir.relativize(file);
+                s3.putObject(PutObjectRequest.builder().bucket(awsClientProvider.getStagingBucket()).key(key).build(),
+                        RequestBody.fromFile(file));
+            }
+        }
+    }
+
+    private void downloadDirectory(S3Client s3, Path targetDir, WorkUnit unit) throws IOException {
+        Path bsonFile = targetDir.resolve(resolveConfig(unit.getDestConnectionRef()).getDatabase())
+                .resolve(unit.getTableName() + ".bson");
+        Files.createDirectories(bsonFile.getParent());
+        s3.getObject(GetObjectRequest.builder()
+                .bucket(awsClientProvider.getStagingBucket())
+                .key(s3Prefix(unit) + resolveConfig(unit.getDestConnectionRef()).getDatabase() + "/" + unit.getTableName() + ".bson")
+                .build(), bsonFile);
+    }
+
+    private void deleteRecursively(Path dir) throws IOException {
+        if (!Files.exists(dir)) {
+            return;
+        }
+        try (Stream<Path> paths = Files.walk(dir)) {
+            paths.sorted((a, b) -> b.compareTo(a)).forEach(p -> {
+                try {
+                    Files.deleteIfExists(p);
+                } catch (IOException ignored) {
+                }
+            });
+        }
+    }
+
+    @Override
+    public WorkUnitResult execute(WorkUnit unit, DispatchParams params) {
+        try {
+            return switch (unit.getType()) {
+                case EXPORT -> awsClientProvider == null ? WorkUnitResult.unsupported(CONNECTOR_TYPE, unit) : doExport(unit);
+                case IMPORT -> awsClientProvider == null ? WorkUnitResult.unsupported(CONNECTOR_TYPE, unit) : doImport(unit);
+                case VALIDATE -> doValidate(unit);
+                case REMEDIATE -> doRemediate(unit);
+                case COPY -> doCopy(unit, params);
+                default -> WorkUnitResult.unsupported(CONNECTOR_TYPE, unit);
+            };
+        } catch (RuntimeException e) {
+            log.error("{} work unit failed for collection {} (operation {}): {}",
+                    unit.getType(), unit.getTableName(), unit.getOperationId(), e.getMessage());
+            return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED).failureReason(e.getMessage()).build();
+        }
+    }
+
     private WorkUnitResult doValidate(WorkUnit unit) {
+        if (unit.isChecksum()) {
+            return WorkUnitResult.compared(digest(resolveConfig(unit.getSourceConnectionRef()), unit.getTableName()),
+                    digest(resolveConfig(unit.getDestConnectionRef()), unit.getTableName()));
+        }
         long sourceCount = documentCount(resolveConfig(unit.getSourceConnectionRef()), unit.getTableName());
         long destCount = documentCount(resolveConfig(unit.getDestConnectionRef()), unit.getTableName());
         return WorkUnitResult.builder()
@@ -283,10 +341,26 @@ public class MongoDBConnector implements LaminarConnector {
         try (MongoClient client = connect(config)) {
             client.getDatabase("admin").runCommand(new Document("replSetStepDown", 60));
             log.info("REPLICA_SET_STEP_DOWN triggered on {}", config.getHost());
-            return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS).opsCompleted(1).build();
+            return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS).build();
         } catch (RuntimeException e) {
             return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED).failureReason(e.getMessage()).build();
         }
+    }
+
+    /** Field order counts: MongoDB treats documents whose fields are in another order as different. */
+    private ContentDigest digest(MongoDBConnectionConfig config, String collectionName) {
+        ContentDigest digest = new ContentDigest();
+        try (MongoClient client = connect(config);
+                MongoCursor<RawBsonDocument> documents = client.getDatabase(config.getDatabase())
+                        .getCollection(collectionName, RawBsonDocument.class).find().batchSize(1_000).iterator()) {
+            while (documents.hasNext()) {
+                ByteBuffer bson = documents.next().getByteBuffer().asNIO();
+                byte[] bytes = new byte[bson.remaining()];
+                bson.get(bytes);
+                digest.add(bytes).endItem();
+            }
+        }
+        return digest;
     }
 
     private long documentCount(MongoDBConnectionConfig config, String collectionName) {
@@ -294,14 +368,6 @@ public class MongoDBConnector implements LaminarConnector {
             MongoDatabase database = client.getDatabase(config.getDatabase());
             return database.getCollection(collectionName).countDocuments();
         }
-    }
-
-    private Date optimeOf(List<Document> members, String stateStr) {
-        return members.stream()
-                .filter(m -> stateStr.equals(m.getString("stateStr")))
-                .findFirst()
-                .map(m -> m.getDate("optimeDate"))
-                .orElse(null);
     }
 
     private MongoClient connect(MongoDBConnectionConfig config) {
@@ -405,53 +471,5 @@ public class MongoDBConnector implements LaminarConnector {
                 .tls(!"false".equalsIgnoreCase(config.get("tls")))
                 .authSource(config.get("authSource"))
                 .build();
-    }
-
-    private String s3Prefix(WorkUnit unit) {
-        return S3_KEY_PREFIX + unit.getOperationId() + "/" + unit.getTableName() + "/";
-    }
-
-    private void uploadDirectory(S3Client s3, Path dir, WorkUnit unit) throws IOException {
-        try (Stream<Path> files = Files.walk(dir)) {
-            for (Path file : files.filter(Files::isRegularFile).toList()) {
-                String key = s3Prefix(unit) + dir.relativize(file);
-                s3.putObject(PutObjectRequest.builder().bucket(awsClientProvider.getStagingBucket()).key(key).build(),
-                        RequestBody.fromFile(file));
-            }
-        }
-    }
-
-    private void downloadDirectory(S3Client s3, Path targetDir, WorkUnit unit) throws IOException {
-        Path bsonFile = targetDir.resolve(resolveConfig(unit.getDestConnectionRef()).getDatabase())
-                .resolve(unit.getTableName() + ".bson");
-        Files.createDirectories(bsonFile.getParent());
-        s3.getObject(GetObjectRequest.builder()
-                .bucket(awsClientProvider.getStagingBucket())
-                .key(s3Prefix(unit) + resolveConfig(unit.getDestConnectionRef()).getDatabase() + "/" + unit.getTableName() + ".bson")
-                .build(), bsonFile);
-    }
-
-    private void deleteRecursively(Path dir) throws IOException {
-        if (!Files.exists(dir)) {
-            return;
-        }
-        try (Stream<Path> paths = Files.walk(dir)) {
-            paths.sorted((a, b) -> b.compareTo(a)).forEach(p -> {
-                try {
-                    Files.deleteIfExists(p);
-                } catch (IOException ignored) {
-                }
-            });
-        }
-    }
-
-    private WorkUnitResult unsupportedRightsize() {
-        return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
-                .failureReason("MongoDBConnector does not support RIGHTSIZE work units").build();
-    }
-
-    private WorkUnitResult unsupportedBootstrap() {
-        return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
-                .failureReason("MongoDBConnector does not support BOOTSTRAP work units").build();
     }
 }

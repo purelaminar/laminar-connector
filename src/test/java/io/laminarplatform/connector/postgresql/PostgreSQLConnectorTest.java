@@ -7,12 +7,15 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.ParameterizedTest;
+import java.util.HashMap;
+import io.laminarplatform.connector.spi.WorkUnitStatus;
 import java.util.Map;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 
 import io.laminarplatform.connector.aws.AwsClientProvider;
 import io.laminarplatform.connector.CapabilitySet;
@@ -28,6 +31,7 @@ import io.laminarplatform.connector.spi.WorkUnitOutcome;
 import io.laminarplatform.connector.spi.FeatureFlags;
 import io.laminarplatform.connector.spi.WorkUnit;
 import io.laminarplatform.connector.spi.WorkUnitType;
+import io.laminarplatform.connector.spi.MigrationMode;
 import io.laminarplatform.connector.spi.Target;
 import io.laminarplatform.connector.spi.TargetRegistry;
 import software.amazon.awssdk.auth.credentials.AnonymousCredentialsProvider;
@@ -47,7 +51,7 @@ class PostgreSQLConnectorTest {
         featureFlagStore = mock(FeatureFlags.class);
         connectorProcessSupervisor = mock(ConnectorProcessSupervisor.class);
         connector = new PostgreSQLConnector(targetRegistry,
-                new SecretsManagerCredentialResolver(new ObjectMapper()), awsClientProvider, new ConnectorRegistry(),
+                ref -> null, awsClientProvider, new ConnectorRegistry(),
                 featureFlagStore, connectorProcessSupervisor);
     }
 
@@ -63,7 +67,7 @@ class PostgreSQLConnectorTest {
     void registersItselfUnderPostgresqlConnectorType() {
         ConnectorRegistry registry = new ConnectorRegistry();
         PostgreSQLConnector self = new PostgreSQLConnector(targetRegistry,
-                new SecretsManagerCredentialResolver(new ObjectMapper()),
+                ref -> null,
                 new AwsClientProvider(AnonymousCredentialsProvider.create(), AnonymousCredentialsProvider.create(),
                 "test-staging-bucket", "us-east-1"),
                 registry, featureFlagStore, connectorProcessSupervisor);
@@ -182,5 +186,47 @@ class PostgreSQLConnectorTest {
         verify(connectorProcessSupervisor).execute(eq(PostgreSQLSubprocessWorker.class.getName()), eq(unit),
                 eq(Map.of("host", "db.example.com", "port", "5432", "database", "orders", "sslMode", "verify-full")),
                 any(), eq(null), eq(null));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"host,evil:5432/x?socketFactory=a.B&y=", "database,x?socketFactory=a.B", "sslMode,disable&socketFactory=a.B"})
+    void aTargetCannotAddDriverPropertiesThroughItsConfig(String field, String value) {
+        Map<String, String> config = new HashMap<>(Map.of("host", "localhost", "port", "1", "database", "db"));
+        config.put(field, value);
+        targetRegistry.register(Target.builder().targetId("evil").connectorType("POSTGRESQL")
+                .connectionConfig(config).build());
+        CredentialResolver<PostgreSQLCredentials> credentials = ref -> new PostgreSQLCredentials("u", "p");
+        PostgreSQLConnector target = new PostgreSQLConnector(targetRegistry, credentials, new ConnectorRegistry());
+
+        WorkUnitResult result = target.execute(WorkUnit.builder().workUnitId("wu").operationId("op")
+                .tableName("orders").type(WorkUnitType.VALIDATE).sourceConnectionRef("evil").destConnectionRef("evil")
+                .build(), DispatchParams.builder().concurrency(1).build());
+
+        assertThat(result.getFailureReason()).startsWith("Invalid");
+    }
+
+    @Test
+    void copyIsRefusedWhileEitherSideIsIsolated() {
+        targetRegistry.register(Target.builder().targetId("plain").connectorType("POSTGRESQL").credentialRef("plain-ref")
+                .connectionConfig(Map.of("host", "h", "database", "d")).build());
+        targetRegistry.register(Target.builder().targetId("isolated").connectorType("POSTGRESQL").credentialRef("isolated-ref")
+                .connectionConfig(Map.of("host", "h", "database", "d")).build());
+        when(featureFlagStore.isEnabled(PostgreSQLConnector.SUBPROCESS_ISOLATION_FLAG, "isolated-ref")).thenReturn(true);
+
+        WorkUnitResult result = connector.execute(WorkUnit.builder().workUnitId("wu").operationId("op").tableName("orders")
+                .type(WorkUnitType.COPY).sourceConnectionRef("plain").destConnectionRef("isolated").build(),
+                DispatchParams.builder().concurrency(1).build());
+
+        assertThat(result.getFailureReason()).contains("subprocess isolation");
+    }
+
+    @Test
+    void withoutAStagingProviderItOffersItemCopyOnly() {
+        PostgreSQLConnector copyOnly = new PostgreSQLConnector(targetRegistry, ref -> null, new ConnectorRegistry());
+
+        assertThat(copyOnly.declareCapabilities().getMigrationModes()).containsExactly(MigrationMode.ITEM_COPY);
+        assertThat(copyOnly.execute(WorkUnit.builder().workUnitId("wu").operationId("op").tableName("orders")
+                .type(WorkUnitType.EXPORT).build(), DispatchParams.builder().concurrency(1).build()).getFailureReason())
+                .contains("EXPORT");
     }
 }

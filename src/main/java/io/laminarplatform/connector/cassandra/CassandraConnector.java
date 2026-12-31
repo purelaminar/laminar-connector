@@ -1,74 +1,110 @@
 package io.laminarplatform.connector.cassandra;
 
+import java.io.File;
 import java.io.IOException;
-import java.util.Set;
 import java.net.InetSocketAddress;
-import java.nio.file.Files;
-import java.nio.file.Path;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.util.stream.Stream;
+import java.util.stream.Collectors;
 
 import javax.net.ssl.SSLContext;
 
-import org.apache.commons.lang3.ObjectUtils;
-import org.apache.commons.lang3.StringUtils;
-import org.springframework.stereotype.Component;
-
+import com.datastax.oss.driver.api.core.AllNodesFailedException;
+import com.datastax.oss.driver.api.core.CqlIdentifier;
 import com.datastax.oss.driver.api.core.CqlSession;
 import com.datastax.oss.driver.api.core.CqlSessionBuilder;
+import com.datastax.oss.driver.api.core.DefaultConsistencyLevel;
+import com.datastax.oss.driver.api.core.DriverTimeoutException;
+import com.datastax.oss.driver.api.core.connection.BusyConnectionException;
+import com.datastax.oss.driver.api.core.cql.BoundStatementBuilder;
+import com.datastax.oss.driver.api.core.cql.PreparedStatement;
+import com.datastax.oss.driver.api.core.cql.ResultSet;
 import com.datastax.oss.driver.api.core.cql.Row;
-
-import io.laminarplatform.connector.aws.AwsClientProvider;
-import io.laminarplatform.connector.LaminarConnector;
-import io.laminarplatform.connector.CapabilitySet;
-import io.laminarplatform.connector.subprocess.ConnectorOp;
+import com.datastax.oss.driver.api.core.cql.SimpleStatement;
+import com.datastax.oss.driver.api.core.cql.SimpleStatementBuilder;
+import com.datastax.oss.driver.api.core.metadata.schema.ColumnMetadata;
+import com.datastax.oss.driver.api.core.metadata.schema.TableMetadata;
+import com.datastax.oss.driver.api.core.servererrors.OverloadedException;
+import com.datastax.oss.driver.api.core.servererrors.UnavailableException;
+import com.datastax.oss.driver.api.core.servererrors.WriteTimeoutException;
+import com.datastax.oss.driver.api.core.ssl.ProgrammaticSslEngineFactory;
+import com.datastax.oss.driver.api.core.type.DataType;
+import com.datastax.oss.driver.api.core.type.DataTypes;
+import com.datastax.oss.driver.api.core.type.ListType;
+import com.datastax.oss.driver.api.core.type.MapType;
+import com.datastax.oss.driver.api.core.type.SetType;
+import com.datastax.oss.driver.api.core.type.UserDefinedType;
+import com.datastax.oss.protocol.internal.util.Bytes;
+import io.laminarplatform.connector.AdaptiveBatchPump;
 import io.laminarplatform.connector.CapabilityManifest;
+import io.laminarplatform.connector.CapabilitySet;
 import io.laminarplatform.connector.ConnectorRegistry;
+import io.laminarplatform.connector.ContentDigest;
 import io.laminarplatform.connector.CredentialResolver;
 import io.laminarplatform.connector.DispatchParams;
 import io.laminarplatform.connector.HealthStatus;
-import io.laminarplatform.connector.JobStatus;
+import io.laminarplatform.connector.LaminarConnector;
 import io.laminarplatform.connector.ProbeShape;
+import io.laminarplatform.connector.RateController;
 import io.laminarplatform.connector.RemediationAction;
 import io.laminarplatform.connector.ReversibilityTier;
 import io.laminarplatform.connector.TelemetrySample;
 import io.laminarplatform.connector.WorkUnitResult;
-import io.laminarplatform.connector.spi.WorkUnitOutcome;
-import io.laminarplatform.connector.spi.WorkUnit;
+import io.laminarplatform.connector.spi.MigrationMode;
 import io.laminarplatform.connector.spi.Target;
 import io.laminarplatform.connector.spi.TargetRegistry;
+import io.laminarplatform.connector.spi.WorkUnit;
+import io.laminarplatform.connector.spi.WorkUnitOutcome;
+import io.laminarplatform.connector.subprocess.ConnectorOp;
 import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import software.amazon.awssdk.core.sync.RequestBody;
-import software.amazon.awssdk.services.s3.S3Client;
-import software.amazon.awssdk.services.s3.model.GetObjectRequest;
-import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
-import software.amazon.awssdk.services.s3.model.PutObjectRequest;
-import software.amazon.awssdk.services.s3.model.S3Object;
+import org.apache.commons.lang3.ObjectUtils;
+import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.Validate;
+import org.springframework.stereotype.Component;
 
+/**
+ * Copies one table into the same table in the destination keyspace, which must already exist with
+ * the same columns. Values keep their write time and remaining TTL, so where the destination holds a
+ * newer value, that one wins, and an interrupted copy can be run again.
+ */
 @Slf4j
 @Component
 @RequiredArgsConstructor
 public class CassandraConnector implements LaminarConnector {
 
     public static final String CONNECTOR_TYPE = "CASSANDRA";
-    private static final String S3_KEY_PREFIX = "cassandra/";
     private static final String NODETOOL_REPAIR_ACTION = "NODETOOL_REPAIR";
     private static final Pattern MUTATION_STAGE_ROW = Pattern.compile("^MutationStage\\s+\\d+\\s+(\\d+)\\s+\\d+");
+    /** Repair and the write backlog need Cassandra's own tool, so they are offered only where it is installed. */
+    private static final boolean HAS_NODETOOL = Arrays.stream(StringUtils.defaultString(System.getenv("PATH"))
+            .split(File.pathSeparator)).anyMatch(dir -> new File(dir, "nodetool").canExecute());
+    private static final int BATCH_ROWS = 25;
+    private static final int PAGE_ROWS = 1_000;
+    private static final int MAX_ATTEMPTS_PER_BATCH = 50;
 
     private final TargetRegistry targetRegistry;
     private final CredentialResolver<CassandraCredentials> credentialResolver;
-    private final AwsClientProvider awsClientProvider;
     private final ConnectorRegistry connectorRegistry;
 
-    private volatile CassandraConnectionConfig lastUsedConfig;
+    private volatile Target lastUsed;
 
     @PostConstruct
     void register() {
@@ -78,19 +114,21 @@ public class CassandraConnector implements LaminarConnector {
     @Override
     public CapabilitySet declareCapabilities() {
         return CapabilitySet.builder()
+                .supportsChecksum(true)
                 .supportsOutOfBandTelemetry(true)
-                .supportsMultiBottleneckReporting(false)
+                .migrationModes(List.of(MigrationMode.ITEM_COPY))
                 .supportedProbeShapes(List.of(ProbeShape.READ_PROBE, ProbeShape.WRITE_PROBE))
                 .maxConcurrentOps(10)
-                .sdkMajorVersion(1)
-                .supportedRemediationActions(List.of(
-                        RemediationAction.builder().actionName(NODETOOL_REPAIR_ACTION).tier(ReversibilityTier.TIER_1).build()))
+                .supportedRemediationActions(HAS_NODETOOL
+                        ? List.of(RemediationAction.builder().actionName(NODETOOL_REPAIR_ACTION).tier(ReversibilityTier.TIER_1).build())
+                        : List.of())
                 .build();
     }
 
     static final CapabilityManifest MANIFEST = new CapabilityManifest(CONNECTOR_TYPE,
             Set.of(ConnectorOp.EXECUTE, ConnectorOp.HEALTH_CHECK, ConnectorOp.READ_TELEMETRY),
-            Set.of(ProbeShape.READ_PROBE, ProbeShape.WRITE_PROBE), Set.of(NODETOOL_REPAIR_ACTION), 10);
+            Set.of(ProbeShape.READ_PROBE, ProbeShape.WRITE_PROBE),
+            HAS_NODETOOL ? Set.of(NODETOOL_REPAIR_ACTION) : Set.of(), 10);
 
     @Override
     public CapabilityManifest capabilityManifest() {
@@ -98,290 +136,354 @@ public class CassandraConnector implements LaminarConnector {
     }
 
     @Override
+    public HealthStatus healthCheck() {
+        Target target = lastUsed;
+        if (target == null) {
+            return HealthStatus.builder().healthy(true).detail("CassandraConnector: no target used yet").build();
+        }
+        try (CqlSession session = connect(target)) {
+            session.execute("SELECT release_version FROM system.local");
+            return HealthStatus.builder().healthy(true).detail("Connected").build();
+        } catch (RuntimeException e) {
+            return HealthStatus.builder().healthy(false).detail(e.getMessage()).build();
+        }
+    }
+
+    /** The number of writes waiting in MutationStage, a stand-in for lag rather than milliseconds. Needs nodetool. */
+    @Override
+    public Optional<TelemetrySample> readTelemetry() {
+        Target target = lastUsed;
+        if (target == null || !HAS_NODETOOL) {
+            return Optional.empty();
+        }
+        try {
+            return nodetool(target, "tpstats").lines().map(MUTATION_STAGE_ROW::matcher).filter(Matcher::find).findFirst()
+                    .map(row -> TelemetrySample.builder().feedDelayMs(Double.parseDouble(row.group(1)))
+                            .capturedAt(Instant.now()).build());
+        } catch (IllegalStateException e) {
+            log.warn("Cannot read Cassandra tpstats: {}", e.getMessage());
+            return Optional.empty();
+        }
+    }
+
+    /** Repairs the target's keyspace. */
+    private WorkUnitResult doRemediate(WorkUnit unit) {
+        Validate.isTrue(HAS_NODETOOL && NODETOOL_REPAIR_ACTION.equals(unit.getAction()),
+                "Unsupported remediation action: %s", unit.getAction());
+        Target target = targetRegistry.require(unit.getSourceConnectionRef());
+        nodetool(target, "repair", "--", target.getConnectionConfig().get("keyspace"));
+        return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS).opsCompleted(1).build();
+    }
+
+    private static String nodetool(Target target, String... arguments) {
+        List<String> command = new ArrayList<>(List.of("nodetool", "-h", target.getConnectionConfig().get("contactPoint")));
+        command.addAll(List.of(arguments));
+        try {
+            Process process = new ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.INHERIT).start();
+            String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            int exitCode = process.waitFor();
+            Validate.validState(exitCode == 0, "nodetool %s exited with code %d", arguments[0], exitCode);
+            return output;
+        } catch (IOException e) {
+            throw new IllegalStateException("nodetool did not start: " + e.getMessage(), e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while waiting for nodetool", e);
+        }
+    }
+
+    @Override
     public WorkUnitResult execute(WorkUnit unit, DispatchParams params) {
         try {
             return switch (unit.getType()) {
-                case EXPORT -> doExport(unit);
-                case IMPORT -> doImport(unit);
                 case VALIDATE -> doValidate(unit);
                 case REMEDIATE -> doRemediate(unit);
-                case RIGHTSIZE -> unsupportedRightsize();
-                case COPY -> WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
-                        .failureReason("CassandraConnector does not support COPY work units").build();
-                case BOOTSTRAP -> unsupportedBootstrap();
+                case COPY -> doCopy(unit, params);
+                default -> WorkUnitResult.unsupported(CONNECTOR_TYPE, unit);
             };
         } catch (RuntimeException e) {
-            log.error("{} work unit failed for keyspace {} (operation {}): {}",
+            log.error("{} work unit failed for table {} (operation {}): {}",
                     unit.getType(), unit.getTableName(), unit.getOperationId(), e.getMessage());
             return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED).failureReason(e.getMessage()).build();
         }
     }
 
     /**
-     * The MutationStage pending-task count, used as a backlog proxy rather than real milliseconds.
+     * Reads in token order, so the cursor is the last row's token. A restart reads that partition
+     * again, because it may have been cut in the middle.
      */
-    @Override
-    public Optional<TelemetrySample> readTelemetry() {
-        CassandraConnectionConfig config = lastUsedConfig;
-        if (config == null) {
-            return Optional.empty();
-        }
-        try {
-            ProcessBuilder builder = new ProcessBuilder("nodetool", "-h", config.getContactPoint(), "tpstats");
-            Process process = builder.start();
-            String output = new String(process.getInputStream().readAllBytes());
-            int exitCode = process.waitFor();
-            if (exitCode != 0) {
-                return Optional.empty();
-            }
-            return output.lines()
-                    .map(MUTATION_STAGE_ROW::matcher)
-                    .filter(Matcher::find)
-                    .findFirst()
-                    .map(m -> Double.parseDouble(m.group(1)))
-                    .map(pending -> TelemetrySample.builder().feedDelayMs(pending).capturedAt(Instant.now()).build());
-        } catch (IOException | InterruptedException | NumberFormatException e) {
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
-            log.warn("Unable to read Cassandra tpstats telemetry: {}", e.getMessage());
-            return Optional.empty();
+    private WorkUnitResult doCopy(WorkUnit unit, DispatchParams params) {
+        RateController controller = params.getRateController() != null
+                ? params.getRateController()
+                : RateController.fixed(params.getConcurrency());
+        try (CqlSession source = connect(unit.getSourceConnectionRef()); CqlSession dest = connect(unit.getDestConnectionRef())) {
+            TableMetadata table = table(source, unit.getTableName());
+            requireCopyable(table, table(dest, unit.getTableName()));
+            controller.onSourceDescribed(estimatedPartitions(source, table), 0);
+
+            TableCopy copy = new TableCopy(table, dest);
+            Iterator<Row> rows = copy.read(source, params.getResumeAfter()).iterator();
+            AdaptiveBatchPump.Result result = AdaptiveBatchPump.run(rows, BATCH_ROWS, copy::write, controller,
+                    MAX_ATTEMPTS_PER_BATCH, copy::cursorOf, params.getCursorListener());
+            log.info("COPY of table {} (operation {}): {} rows, {} writes, {} throttled", unit.getTableName(),
+                    unit.getOperationId(), result.getItemsWritten(), result.getOpsIssued(), result.getOpsThrottled());
+            return result.toWorkUnitResult();
         }
     }
 
-    @Override
-    public JobStatus queryJobStatus(String jobId) {
-        try {
-            long pid = Long.parseLong(jobId);
-            return ProcessHandle.of(pid)
-                    .map(handle -> handle.isAlive() ? JobStatus.RUNNING : JobStatus.COMPLETED)
-                    .orElse(JobStatus.UNKNOWN);
-        } catch (NumberFormatException e) {
-            return JobStatus.UNKNOWN;
+    /** The statements for one table, and how a row maps onto them. */
+    private static final class TableCopy {
+
+        /** Values written together: same write time (microseconds) and same remaining TTL (seconds, 0 for none). */
+        private record Stamp(long writeTime, int ttl) {
+        }
+
+        private final TableMetadata table;
+        private final List<ColumnMetadata> columns;
+        private final Map<Integer, Integer> stampIndexByColumn = new HashMap<>();
+        private final int tokenIndex;
+        private final CqlSession dest;
+        private final PreparedStatement insert;
+        private final long startedAtMicros = TimeUnit.MILLISECONDS.toMicros(Instant.now().toEpochMilli());
+
+        TableCopy(TableMetadata table, CqlSession dest) {
+            this.table = table;
+            this.dest = dest;
+            this.columns = List.copyOf(table.getColumns().values());
+            this.tokenIndex = columns.size();
+            int next = tokenIndex + 1;
+            for (int i = 0; i < columns.size(); i++) {
+                if (!table.getPrimaryKey().contains(columns.get(i)) && !isMultiCell(columns.get(i).getType())) {
+                    stampIndexByColumn.put(i, next);
+                    next += 2;
+                }
+            }
+            this.insert = dest.prepare("INSERT INTO " + name(table) + " (" + names(columns) + ") VALUES ("
+                    + columns.stream().map(column -> "?").collect(Collectors.joining(", "))
+                    + ") USING TIMESTAMP ? AND TTL ?");
+        }
+
+        ResultSet read(CqlSession source, String resumeAfter) {
+            StringBuilder select = new StringBuilder("SELECT ").append(names(columns)).append(", ").append(token(table));
+            new TreeMap<>(stampIndexByColumn).keySet().forEach(i -> {
+                String column = columns.get(i).getName().asCql(false);
+                select.append(", WRITETIME(").append(column).append("), TTL(").append(column).append(')');
+            });
+            select.append(" FROM ").append(name(table));
+            SimpleStatementBuilder statement;
+            if (resumeAfter == null) {
+                statement = SimpleStatement.builder(select.toString());
+            } else {
+                statement = SimpleStatement.builder(select.append(" WHERE ").append(token(table)).append(" >= ?").toString())
+                        .addPositionalValue(Long.parseLong(resumeAfter));
+            }
+            return source.execute(statement.setPageSize(PAGE_ROWS)
+                    .setConsistencyLevel(DefaultConsistencyLevel.LOCAL_QUORUM).build());
+        }
+
+        /** Null for the older partitioners, whose tokens are not longs; those copies restart from the first row. */
+        String cursorOf(Row row) {
+            return row.getColumnDefinitions().get(tokenIndex).getType().equals(DataTypes.BIGINT)
+                    ? String.valueOf(row.getLong(tokenIndex)) : null;
+        }
+
+        /** Returns the rows the cluster was too busy to accept. Writing a row twice changes nothing. */
+        List<Row> write(List<Row> batch) {
+            List<List<CompletionStage<?>>> writes = new ArrayList<>();
+            for (Row row : batch) {
+                writes.add(startWrites(row));
+            }
+            List<Row> rejected = new ArrayList<>();
+            for (int i = 0; i < batch.size(); i++) {
+                try {
+                    writes.get(i).forEach(write -> write.toCompletableFuture().join());
+                } catch (CompletionException e) {
+                    if (!isOverload(e.getCause())) {
+                        throw new IllegalStateException("INSERT failed: " + e.getCause().getMessage(), e.getCause());
+                    }
+                    rejected.add(batch.get(i));
+                }
+            }
+            return rejected;
+        }
+
+        /** One INSERT per distinct stamp. Columns it does not set are left alone, not overwritten with null. */
+        private List<CompletionStage<?>> startWrites(Row row) {
+            Map<Stamp, List<Integer>> columnsByStamp = new HashMap<>();
+            Stamp newest = null;
+            for (Map.Entry<Integer, Integer> entry : stampIndexByColumn.entrySet()) {
+                int at = entry.getValue();
+                if (row.isNull(entry.getKey()) || row.isNull(at)) {
+                    continue;
+                }
+                Stamp stamp = new Stamp(row.getLong(at), row.isNull(at + 1) ? 0 : row.getInt(at + 1));
+                columnsByStamp.computeIfAbsent(stamp, s -> new ArrayList<>()).add(entry.getKey());
+                if (newest == null || stamp.writeTime() > newest.writeTime()) {
+                    newest = stamp;
+                }
+            }
+            // shortcut: Cassandra 4 does not report a stamp for collections or bare keys, so they take the row's
+            // newest one, or the start of the copy; read them per element when Cassandra 5 is the minimum.
+            Stamp fallback = newest != null ? newest : new Stamp(startedAtMicros, 0);
+            List<Integer> unstamped = columnsByStamp.computeIfAbsent(fallback, s -> new ArrayList<>());
+            for (int i = 0; i < columns.size(); i++) {
+                if (!row.isNull(i) && !stampIndexByColumn.containsKey(i) && !table.getPrimaryKey().contains(columns.get(i))) {
+                    unstamped.add(i);
+                }
+            }
+
+            List<CompletionStage<?>> writes = new ArrayList<>();
+            columnsByStamp.forEach((stamp, indexes) -> {
+                BoundStatementBuilder statement = insert.boundStatementBuilder();
+                for (int i = 0; i < columns.size(); i++) {
+                    if (indexes.contains(i) || table.getPrimaryKey().contains(columns.get(i))) {
+                        // Raw bytes: the types match, so nothing needs decoding.
+                        ByteBuffer value = row.getBytesUnsafe(i);
+                        statement = statement.setBytesUnsafe(i, value);
+                    }
+                }
+                writes.add(dest.executeAsync(statement
+                        .setLong(columns.size(), stamp.writeTime())
+                        .setInt(columns.size() + 1, stamp.ttl())
+                        .setIdempotence(true)
+                        .setConsistencyLevel(DefaultConsistencyLevel.LOCAL_QUORUM)
+                        .build()));
+            });
+            return writes;
         }
     }
 
-    @Override
-    public HealthStatus healthCheck() {
-        CassandraConnectionConfig config = lastUsedConfig;
-        if (config == null) {
-            return HealthStatus.builder().healthy(true).detail("CassandraConnector: no bound target to health-check yet")
-                    .build();
+    static boolean isOverload(Throwable error) {
+        if (error instanceof AllNodesFailedException all && !all.getAllErrors().isEmpty()) {
+            return all.getAllErrors().values().stream().flatMap(List::stream).allMatch(CassandraConnector::isOverload);
         }
-        try (CqlSession session = connect(config)) {
-            Row row = session.execute("SELECT release_version FROM system.local").one();
-            return HealthStatus.builder().healthy(row != null).detail("Connected to " + config.getContactPoint()).build();
-        } catch (RuntimeException e) {
-            return HealthStatus.builder().healthy(false).detail(e.getMessage()).build();
-        }
+        return error instanceof OverloadedException || error instanceof WriteTimeoutException
+                || error instanceof UnavailableException || error instanceof DriverTimeoutException
+                || error instanceof BusyConnectionException;
     }
 
-    private WorkUnitResult doExport(WorkUnit unit) {
-        String keyspace = unit.getTableName();
-        CassandraConnectionConfig config = resolveConfig(unit.getSourceConnectionRef(), keyspace);
-        lastUsedConfig = config;
-        String snapshotName = "laminar-" + unit.getOperationId();
-
-        try {
-            ProcessBuilder builder = new ProcessBuilder("nodetool", "-h", config.getContactPoint(),
-                    "snapshot", "-t", snapshotName, keyspace);
-            Process process = builder.start();
-            long pid = process.pid();
-            int exitCode = process.waitFor();
-            if (exitCode != 0) {
-                return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
-                        .failureReason("nodetool snapshot exited with code " + exitCode)
-                        .jobId(Optional.of(String.valueOf(pid))).build();
-            }
-
-            Path keyspaceDir = Path.of(config.getDataDirectory(), keyspace);
-            S3Client s3 = awsClientProvider.getStagingS3Client();
-            long uploaded = uploadSnapshotFiles(s3, keyspaceDir, snapshotName, unit);
-
-            return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS)
-                    .exportArn("s3://" + awsClientProvider.getStagingBucket() + "/" + s3Prefix(unit))
-                    .bytesTransferred(uploaded)
-                    .jobId(Optional.of(String.valueOf(pid))).build();
-        } catch (IOException | InterruptedException e) {
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
-            throw new IllegalStateException("nodetool snapshot failed for keyspace " + keyspace, e);
+    private static void requireCopyable(TableMetadata source, TableMetadata dest) {
+        for (ColumnMetadata column : source.getColumns().values()) {
+            Validate.isTrue(!column.isStatic(), "Tables with static columns are not supported yet: %s", column.getName());
+            Validate.isTrue(!column.getType().equals(DataTypes.COUNTER), "Counter tables are not supported yet: %s", column.getName());
+            // Values are copied as raw bytes, so another type would be stored as nonsense.
+            ColumnMetadata match = dest.getColumns().get(column.getName());
+            Validate.isTrue(match != null && match.getType().asCql(true, false).equals(column.getType().asCql(true, false)),
+                    "The destination table has no column %s of the same type", column.getName());
         }
+        Validate.isTrue(columnNames(source).equals(columnNames(dest)), "The destination table has a different primary key");
     }
 
-    private WorkUnitResult doImport(WorkUnit unit) {
-        CassandraConnectionConfig config = resolveConfig(unit.getDestConnectionRef(), unit.getTableName());
-
-        try {
-            Path stagingDir = Files.createTempDirectory("laminar-sstableloader-");
-            S3Client s3 = awsClientProvider.getStagingS3Client();
-            downloadSnapshotFiles(s3, stagingDir, unit);
-
-            ProcessBuilder builder = new ProcessBuilder("sstableloader",
-                    "-d", config.getContactPoint(), stagingDir.toString());
-            Process process = builder.start();
-            long pid = process.pid();
-            int exitCode = process.waitFor();
-            deleteRecursively(stagingDir);
-
-            if (exitCode != 0) {
-                return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
-                        .failureReason("sstableloader exited with code " + exitCode)
-                        .jobId(Optional.of(String.valueOf(pid))).build();
-            }
-            return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS)
-                    .jobId(Optional.of(String.valueOf(pid))).build();
-        } catch (IOException | InterruptedException e) {
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
-            throw new IllegalStateException("sstableloader failed for keyspace " + unit.getTableName(), e);
-        }
+    private static List<CqlIdentifier> columnNames(TableMetadata table) {
+        return table.getPrimaryKey().stream().map(ColumnMetadata::getName).toList();
     }
 
+    /** Stored as many cells, so it has no single write time. */
+    private static boolean isMultiCell(DataType type) {
+        return type instanceof ListType list && !list.isFrozen()
+                || type instanceof SetType set && !set.isFrozen()
+                || type instanceof MapType map && !map.isFrozen()
+                || type instanceof UserDefinedType udt && !udt.isFrozen();
+    }
+
+    /** Pages through the keys: COUNT(*) on a large table times out. */
     private WorkUnitResult doValidate(WorkUnit unit) {
-        long sourceCount = rowCount(resolveConfig(unit.getSourceConnectionRef(), unit.getTableName()));
-        long destCount = rowCount(resolveConfig(unit.getDestConnectionRef(), unit.getTableName()));
-        return WorkUnitResult.builder()
-                .outcome(WorkUnitOutcome.SUCCESS)
-                .validationMismatch(sourceCount != destCount)
-                .sourceCount(sourceCount)
-                .destCount(destCount)
-                .build();
-    }
-
-    private WorkUnitResult doRemediate(WorkUnit unit) {
-        if (!NODETOOL_REPAIR_ACTION.equals(unit.getAction())) {
-            return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
-                    .failureReason("Unsupported remediation action: " + unit.getAction()).build();
-        }
-        CassandraConnectionConfig config = resolveConfig(unit.getSourceConnectionRef(), unit.getTableName());
-        try {
-            ProcessBuilder builder = new ProcessBuilder("nodetool", "-h", config.getContactPoint(),
-                    "repair", config.getKeyspace());
-            Process process = builder.start();
-            int exitCode = process.waitFor();
-            if (exitCode != 0) {
-                return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
-                        .failureReason("nodetool repair exited with code " + exitCode).build();
+        if (unit.isChecksum()) {
+            try (CqlSession source = connect(unit.getSourceConnectionRef()); CqlSession dest = connect(unit.getDestConnectionRef())) {
+                List<ColumnMetadata> columns = List.copyOf(table(source, unit.getTableName()).getColumns().values());
+                return WorkUnitResult.compared(digest(source, unit.getTableName(), columns),
+                        digest(dest, unit.getTableName(), columns));
             }
-            log.info("NODETOOL_REPAIR completed for keyspace {} on {}", config.getKeyspace(), config.getContactPoint());
-            return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS).opsCompleted(1).build();
-        } catch (IOException | InterruptedException e) {
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
+        }
+        long sourceCount = rowCount(unit.getSourceConnectionRef(), unit.getTableName());
+        long destCount = rowCount(unit.getDestConnectionRef(), unit.getTableName());
+        return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS).sourceCount(sourceCount).destCount(destCount)
+                .validationMismatch(sourceCount != destCount).build();
+    }
+
+    /** Values only: write times and expiry are not compared. */
+    private static ContentDigest digest(CqlSession session, String tableName, List<ColumnMetadata> columns) {
+        ContentDigest digest = new ContentDigest();
+        for (Row row : session.execute(SimpleStatement.builder("SELECT " + names(columns) + " FROM " + name(table(session, tableName)))
+                .setPageSize(PAGE_ROWS).setConsistencyLevel(DefaultConsistencyLevel.LOCAL_QUORUM).build())) {
+            for (int i = 0; i < columns.size(); i++) {
+                ByteBuffer value = row.getBytesUnsafe(i);
+                digest.add(value == null ? null : Bytes.getArray(value));
             }
-            return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED).failureReason(e.getMessage()).build();
+            digest.endItem();
+        }
+        return digest;
+    }
+
+    private long rowCount(String connectionRef, String tableName) {
+        try (CqlSession session = connect(connectionRef)) {
+            TableMetadata table = table(session, tableName);
+            long count = 0;
+            for (Iterator<Row> rows = session.execute(SimpleStatement.builder("SELECT " + token(table) + " FROM " + name(table))
+                    .setPageSize(PAGE_ROWS).setConsistencyLevel(DefaultConsistencyLevel.LOCAL_QUORUM).build())
+                    .iterator(); rows.hasNext(); rows.next()) {
+                count++;
+            }
+            return count;
         }
     }
 
-    private long rowCount(CassandraConnectionConfig config) {
-        try (CqlSession session = connect(config)) {
-            Row row = session.execute("SELECT COUNT(*) FROM " + config.getKeyspace() + "." + config.getKeyspace()).one();
-            return row != null ? row.getLong(0) : 0L;
+    /** One node's estimate, for progress only. */
+    private static long estimatedPartitions(CqlSession session, TableMetadata table) {
+        long partitions = 0;
+        for (Row row : session.execute(SimpleStatement.newInstance(
+                "SELECT partitions_count FROM system.size_estimates WHERE keyspace_name = ? AND table_name = ?",
+                table.getKeyspace().asInternal(), table.getName().asInternal()))) {
+            partitions += row.getLong(0);
         }
+        return partitions;
     }
 
-    private CqlSession connect(CassandraConnectionConfig config) {
-        lastUsedConfig = config;
-        CassandraCredentials credentials = credentialResolver.resolve(config.getCredentialRef());
+    private static TableMetadata table(CqlSession session, String tableName) {
+        CqlIdentifier keyspace = session.getKeyspace().orElseThrow();
+        return session.getMetadata().getKeyspace(keyspace)
+                .flatMap(metadata -> metadata.getTable(CqlIdentifier.fromInternal(tableName)))
+                .orElseThrow(() -> new IllegalArgumentException("No table " + tableName + " in keyspace " + keyspace));
+    }
+
+    /** Without the keyspace, because the destination's may have another name; the session supplies it. */
+    private static String name(TableMetadata table) {
+        return table.getName().asCql(false);
+    }
+
+    private static String token(TableMetadata table) {
+        return "token(" + names(table.getPartitionKey()) + ")";
+    }
+
+    private static String names(List<ColumnMetadata> columns) {
+        return columns.stream().map(column -> column.getName().asCql(false)).collect(Collectors.joining(", "));
+    }
+
+    private CqlSession connect(String connectionRef) {
+        Target target = targetRegistry.require(connectionRef);
+        lastUsed = target;
+        return connect(target);
+    }
+
+    private CqlSession connect(Target target) {
+        Map<String, String> config = ObjectUtils.defaultIfNull(target.getConnectionConfig(), Map.of());
+        CassandraCredentials credentials = credentialResolver.resolve(target.getCredentialRef());
         CqlSessionBuilder builder = CqlSession.builder()
-                .addContactPoint(new InetSocketAddress(config.getContactPoint(), config.getPort()))
-                .withLocalDatacenter(config.getLocalDatacenter())
-                .withKeyspace(config.getKeyspace());
+                .addContactPoint(new InetSocketAddress(
+                        Validate.notBlank(config.get("contactPoint"), "Cassandra contactPoint is required"),
+                        Integer.parseInt(StringUtils.defaultIfBlank(config.get("port"), "9042"))))
+                .withLocalDatacenter(Validate.notBlank(config.get("localDatacenter"), "Cassandra localDatacenter is required"))
+                .withKeyspace(CqlIdentifier.fromInternal(Validate.notBlank(config.get("keyspace"), "Cassandra keyspace is required")));
         if (StringUtils.isNotBlank(credentials.getUsername())) {
             builder.withAuthCredentials(credentials.getUsername(), credentials.getPassword());
         }
-        if (config.isTls()) {
+        if (!"false".equalsIgnoreCase(config.get("tls"))) {
             try {
-                builder.withSslContext(SSLContext.getDefault());
+                builder.withSslEngineFactory(new ProgrammaticSslEngineFactory(SSLContext.getDefault(), null, true));
             } catch (NoSuchAlgorithmException e) {
                 throw new IllegalStateException("No default SSLContext available for Cassandra TLS", e);
             }
         }
         return builder.build();
-    }
-
-    private long uploadSnapshotFiles(S3Client s3, Path keyspaceDir, String snapshotName, WorkUnit unit) throws IOException {
-        long[] total = {0L};
-        if (!Files.exists(keyspaceDir)) {
-            return 0L;
-        }
-        try (Stream<Path> tableDirs = Files.list(keyspaceDir)) {
-            tableDirs.filter(Files::isDirectory).forEach(tableDir -> {
-                Path snapshotDir = tableDir.resolve("snapshots").resolve(snapshotName);
-                if (!Files.exists(snapshotDir)) {
-                    return;
-                }
-                try (Stream<Path> files = Files.walk(snapshotDir)) {
-                    for (Path file : files.filter(Files::isRegularFile).toList()) {
-                        String key = s3Prefix(unit) + tableDir.getFileName() + "/" + snapshotDir.relativize(file);
-                        s3.putObject(PutObjectRequest.builder().bucket(awsClientProvider.getStagingBucket()).key(key).build(),
-                                RequestBody.fromFile(file));
-                        total[0] += file.toFile().length();
-                    }
-                } catch (IOException e) {
-                    throw new IllegalStateException("Unable to walk snapshot dir " + snapshotDir, e);
-                }
-            });
-        }
-        return total[0];
-    }
-
-    private void downloadSnapshotFiles(S3Client s3, Path stagingDir, WorkUnit unit) throws IOException {
-        List<S3Object> objects = s3.listObjectsV2(ListObjectsV2Request.builder()
-                .bucket(awsClientProvider.getStagingBucket()).prefix(s3Prefix(unit)).build()).contents();
-        for (S3Object object : objects) {
-            Path relative = Path.of(object.key().substring(s3Prefix(unit).length()));
-            Path destination = stagingDir.resolve(relative);
-            Files.createDirectories(destination.getParent());
-            s3.getObject(GetObjectRequest.builder().bucket(awsClientProvider.getStagingBucket()).key(object.key()).build(),
-                    destination);
-        }
-    }
-
-    private void deleteRecursively(Path dir) throws IOException {
-        if (!Files.exists(dir)) {
-            return;
-        }
-        try (Stream<Path> paths = Files.walk(dir)) {
-            paths.sorted((a, b) -> b.compareTo(a)).forEach(p -> {
-                try {
-                    Files.deleteIfExists(p);
-                } catch (IOException ignored) {
-                }
-            });
-        }
-    }
-
-    private String s3Prefix(WorkUnit unit) {
-        return S3_KEY_PREFIX + unit.getOperationId() + "/" + unit.getTableName() + "/";
-    }
-
-    CassandraConnectionConfig resolveConfig(String connectionRef, String keyspace) {
-        Target target = targetRegistry.require(connectionRef);
-        Map<String, String> config = ObjectUtils.defaultIfNull(target.getConnectionConfig(), Map.of());
-        String portValue = config.get("port");
-        int port = StringUtils.isNotBlank(portValue) ? Integer.parseInt(portValue) : 9042;
-        return CassandraConnectionConfig.builder()
-                .contactPoint(config.get("contactPoint"))
-                .port(port)
-                .localDatacenter(config.get("localDatacenter"))
-                .dataDirectory(config.get("dataDirectory"))
-                .keyspace(keyspace)
-                .credentialRef(target.getCredentialRef())
-                .tls(!"false".equalsIgnoreCase(config.get("tls")))
-                .build();
-    }
-
-    private WorkUnitResult unsupportedRightsize() {
-        return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
-                .failureReason("CassandraConnector does not support RIGHTSIZE work units").build();
-    }
-
-    private WorkUnitResult unsupportedBootstrap() {
-        return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
-                .failureReason("CassandraConnector does not support BOOTSTRAP work units").build();
     }
 }

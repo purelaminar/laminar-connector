@@ -1,133 +1,181 @@
 package io.laminarplatform.connector.redis;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
 
 import java.util.Map;
+import java.util.stream.IntStream;
 
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
-import org.testcontainers.utility.DockerImageName;
 
-import io.laminarplatform.connector.aws.AwsClientProvider;
-import io.laminarplatform.connector.LaminarConnector;
-import io.laminarplatform.connector.ConnectorRegistry;
-import io.laminarplatform.connector.ConnectorTestHarness;
 import io.laminarplatform.connector.HealthStatus;
-import io.laminarplatform.connector.TestcontainerConnector;
+import io.laminarplatform.connector.DispatchParams;
 import io.laminarplatform.connector.WorkUnitResult;
-import io.laminarplatform.connector.spi.WorkUnitOutcome;
-import io.laminarplatform.connector.spi.WorkUnit;
-import io.laminarplatform.connector.spi.WorkUnitStatus;
-import io.laminarplatform.connector.spi.WorkUnitType;
 import io.laminarplatform.connector.spi.Target;
+import io.laminarplatform.connector.spi.WorkUnit;
+import io.laminarplatform.connector.spi.WorkUnitOutcome;
+import io.laminarplatform.connector.spi.WorkUnitType;
+import io.laminarplatform.connector.ConnectorRegistry;
 import io.laminarplatform.connector.spi.TargetRegistry;
-import software.amazon.awssdk.auth.credentials.AnonymousCredentialsProvider;
+import io.lettuce.core.RedisClient;
+import io.lettuce.core.RedisURI;
+import io.lettuce.core.api.sync.RedisCommands;
 
 @Tag("testcontainers")
 @Testcontainers
-@TestcontainerConnector(image = "redis:7-alpine")
-class RedisConnectorTest extends ConnectorTestHarness {
+class RedisConnectorTest {
 
     @Container
-    static final GenericContainer<?> REDIS = new GenericContainer<>(DockerImageName.parse("redis:7-alpine"))
-            .withExposedPorts(6379);
+    static final GenericContainer<?> SOURCE = redis();
+    @Container
+    static final GenericContainer<?> DEST = redis();
+    @Container
+    static final GenericContainer<?> CLUSTER = redis("--cluster-enabled", "yes");
 
-    private RedisConnector connector;
-    private String targetId;
+    private static RedisClient client;
+    private static RedisCommands<String, String> source;
+    private static RedisCommands<String, String> dest;
+    private static RedisConnector connector;
+
+    private static GenericContainer<?> redis(String... args) {
+        return new GenericContainer<>("redis:7-alpine").withExposedPorts(6379)
+                .withCommand("redis-server --requirepass pw " + String.join(" ", args));
+    }
+
+    @BeforeAll
+    static void setUp() {
+        client = RedisClient.create();
+        source = commands(SOURCE);
+        dest = commands(DEST);
+        TargetRegistry targets = new TargetRegistry();
+        Map.of("src", SOURCE, "dst", DEST, "cluster", CLUSTER).forEach((id, redis) ->
+                targets.register(Target.builder().targetId(id).connectorType("REDIS").credentialRef("ref")
+                        .connectionConfig(Map.of("host", redis.getHost(), "port", String.valueOf(redis.getFirstMappedPort()),
+                                "tls", "false")).build()));
+        connector = new RedisConnector(targets, ref -> new RedisCredentials("default", "pw"), new ConnectorRegistry());
+    }
+
+    private static RedisCommands<String, String> commands(GenericContainer<?> redis) {
+        return client.connect(RedisURI.create(
+                "redis://:pw@" + redis.getHost() + ":" + redis.getFirstMappedPort())).sync();
+    }
+
+    @AfterAll
+    static void tearDown() {
+        client.shutdown();
+    }
 
     @BeforeEach
-    void setUp() {
-        TargetRegistry targetRegistry = new TargetRegistry();
-        SecretsManagerCredentialResolver credentialResolver = mock(SecretsManagerCredentialResolver.class);
-        when(credentialResolver.resolve(any())).thenReturn(new RedisCredentials(null, null));
-
-        connector = new RedisConnector(targetRegistry, credentialResolver,
-                new AwsClientProvider(AnonymousCredentialsProvider.create(), AnonymousCredentialsProvider.create(),
-                "test-staging-bucket", "us-east-1"),
-                new ConnectorRegistry());
-
-        Target target = targetRegistry.register(Target.builder()
-                .targetId("redis-target")
-                .connectorType(RedisConnector.CONNECTOR_TYPE)
-                .connectionConfig(Map.of(
-                        "host", REDIS.getHost(),
-                        "port", String.valueOf(REDIS.getMappedPort(6379)),
-                        "rdbFilePath", "/nonexistent/dump.rdb",
-                        // The container has no TLS listener, so opt out of the tls=true default.
-                        "tls", "false"))
-                .credentialRef("unused-mocked-ref")
-                .build());
-        targetId = target.getTargetId();
-    }
-
-    @Override
-    protected LaminarConnector connector() {
-        return connector;
-    }
-
-    @Override
-    protected WorkUnit sampleExportWorkUnit() {
-        return WorkUnit.builder()
-                .workUnitId("wu-redis-export").operationId("op-redis").tableName("default").partitionKey("default")
-                .type(WorkUnitType.EXPORT).status(WorkUnitStatus.PENDING)
-                .sourceConnectionRef(targetId).destConnectionRef(targetId)
-                .build();
+    void empty() {
+        source.flushall();
+        dest.flushall();
     }
 
     @Test
-    void registersItselfUnderRedisConnectorType() {
-        ConnectorRegistry registry = new ConnectorRegistry();
-        RedisConnector self = new RedisConnector(new TargetRegistry(), mock(SecretsManagerCredentialResolver.class),
-                new AwsClientProvider(AnonymousCredentialsProvider.create(), AnonymousCredentialsProvider.create(),
-                "test-staging-bucket", "us-east-1"), registry);
-        self.register();
-        assertThat(registry.get("REDIS")).isSameAs(self);
+    void copiesEveryKindOfKeyWithItsExpiryAndCanBeRunAgain() {
+        for (int i = 0; i < 2_000; i++) {
+            source.set("k:" + i, "v" + i);
+        }
+        source.hset("hash", Map.of("a", "1", "b", "2"));
+        source.rpush("list", "x", "y", "x");
+        source.zadd("scores", 1.5, "one");
+        source.sadd("tags", IntStream.range(0, 600).mapToObj(i -> "tag" + i).toArray(String[]::new));
+        source.xadd("events", Map.of("kind", "made"));
+        source.setex("session", 500, "short-lived");
+        dest.set("k:7", "already here");
+
+        assertThat(copy("src", "*").getFailureReason()).isNull();
+        assertThat(copy("src", "*").getFailureReason()).isNull();
+
+        WorkUnitResult counts = connector.execute(unit(WorkUnitType.VALIDATE, "src", "*"), null);
+        assertThat(counts.getSourceCount()).isEqualTo(2_006);
+        assertThat(counts.getDestCount()).isEqualTo(2_006);
+        assertThat(dest.get("k:1999")).isEqualTo("v1999");
+        assertThat(dest.get("k:7")).isEqualTo("already here");
+        assertThat(dest.hgetall("hash")).isEqualTo(Map.of("a", "1", "b", "2"));
+        assertThat(dest.lrange("list", 0, -1)).containsExactly("x", "y", "x");
+        assertThat(dest.zscore("scores", "one")).isEqualTo(1.5);
+        assertThat(dest.ttl("session")).isBetween(400L, 500L);
+        assertThat(dest.ttl("hash")).isEqualTo(-1);
+
+        assertThat(differing()).isEqualTo(1); // k:7
+        dest.set("k:7", "v7");
+        assertThat(differing()).isZero();
+        Map<String, Runnable> changes = Map.of(
+                "a field", () -> dest.hset("hash", "a", "2"),
+                "list order", () -> dest.lset("list", 2, "y"),
+                "a score", () -> dest.zadd("scores", 1.6, "one"),
+                "a member", () -> dest.srem("tags", "tag5"),
+                "a stream entry", () -> dest.xtrim("events", 0),
+                "an expiry", () -> dest.persist("session"));
+        changes.values().forEach(Runnable::run);
+        assertThat(differing()).isBetween(3L, 6L); // a lower bound
+        for (Map.Entry<String, Runnable> change : changes.entrySet()) {
+            dest.flushall();
+            copy("src", "*");
+            assertThat(differing()).isZero();
+            change.getValue().run();
+            assertThat(differing()).as(change.getKey()).isEqualTo(1);
+        }
+    }
+
+    private static Long differing() {
+        return connector.execute(unit(WorkUnitType.VALIDATE, "src", "*").toBuilder().checksum(true).build(), null).getItemsDiffering();
     }
 
     @Test
-    void validateAgainstLiveContainerReportsMatchingDbsize() {
-        WorkUnit validateUnit = WorkUnit.builder()
-                .workUnitId("wu-redis-validate").operationId("op-redis").tableName("default").partitionKey("default")
-                .type(WorkUnitType.VALIDATE).status(WorkUnitStatus.PENDING)
-                .sourceConnectionRef(targetId).destConnectionRef(targetId)
-                .build();
-        WorkUnitResult result = connector.execute(validateUnit, null);
+    void aPrefixIsTakenLiterally() {
+        source.set("a[1]:x", "yes");
+        source.set("a1:x", "no");
 
-        assertThat(result.getOutcome()).isEqualTo(WorkUnitOutcome.SUCCESS);
-        assertThat(result.isValidationMismatch()).isFalse();
-        assertThat(result.getSourceCount()).isEqualTo(result.getDestCount());
+        copy("src", "a[1]:");
+
+        assertThat(dest.keys("*")).containsExactly("a[1]:x");
+        assertThat(connector.execute(unit(WorkUnitType.VALIDATE, "src", "a[1]:"), null).getSourceCount()).isEqualTo(1);
     }
 
     @Test
-    void healthCheckAgainstBoundLiveContainerIsHealthy() {
-        connector.execute(sampleExportWorkUnit(), null);
-        HealthStatus status = connector.healthCheck();
-        assertThat(status.isHealthy()).isTrue();
+    void refusesAClusterRatherThanCopyOneNodesShareOfTheKeys() {
+        WorkUnitResult result = copy("cluster", "*");
+
+        assertThat(result.getOutcome()).isEqualTo(WorkUnitOutcome.FAILED);
+        assertThat(result.getFailureReason()).contains("Cluster is not supported");
     }
 
     @Test
-    void resolveConfigDefaultsTlsToTrueWhenNotSpecified() {
-        TargetRegistry targetRegistry = new TargetRegistry();
-        RedisConnector isolatedConnector = new RedisConnector(targetRegistry, mock(SecretsManagerCredentialResolver.class),
-                new AwsClientProvider(AnonymousCredentialsProvider.create(), AnonymousCredentialsProvider.create(),
-                "test-staging-bucket", "us-east-1"),
-                new ConnectorRegistry());
-        Target target = targetRegistry.register(Target.builder()
-                .targetId("redis-no-tls-specified")
-                .connectorType(RedisConnector.CONNECTOR_TYPE)
-                .connectionConfig(Map.of("host", "localhost", "port", "6379"))
-                .credentialRef("unused")
-                .build());
+    void aDestinationThatIsOutOfMemoryFailsTheCopy() {
+        source.set("k", "v".repeat(10_000));
+        dest.configSet("maxmemory", "1");
+        try {
+            WorkUnitResult result = copy("src", "*");
 
-        RedisConnectionConfig config = isolatedConnector.resolveConfig(target.getTargetId());
+            assertThat(result.getOutcome()).isEqualTo(WorkUnitOutcome.FAILED);
+            assertThat(result.getFailureReason()).contains("OOM");
+        } finally {
+            dest.configSet("maxmemory", "0");
+        }
+    }
 
-        assertThat(config.isTls()).isTrue();
+    private static WorkUnitResult copy(String from, String prefix) {
+        return connector.execute(unit(WorkUnitType.COPY, from, prefix), DispatchParams.builder().concurrency(4).build());
+    }
+
+    private static WorkUnit unit(WorkUnitType type, String from, String prefix) {
+        return WorkUnit.builder().operationId("op").tableName(prefix).type(type)
+                .sourceConnectionRef(from).destConnectionRef("dst").build();
+    }
+
+    @Test
+    void healthFollowsTheTargetLastUsed() {
+        copy("src", "*");
+
+        assertThat(connector.healthCheck()).isEqualTo(HealthStatus.builder().healthy(true).detail("Connected").build());
+        assertThat(connector.readTelemetry()).isEmpty(); // not a replica
     }
 }

@@ -1,12 +1,10 @@
 package io.laminarplatform.connector.bigtable;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
 
 import java.io.IOException;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 
 import org.junit.jupiter.api.AfterAll;
@@ -29,6 +27,7 @@ import com.google.cloud.bigtable.data.v2.BigtableDataSettings;
 import com.google.cloud.bigtable.data.v2.models.RowMutation;
 import com.google.cloud.bigtable.data.v2.models.TableId;
 
+import io.laminarplatform.connector.CredentialResolver;
 import io.laminarplatform.connector.aws.AwsClientProvider;
 import io.laminarplatform.connector.LaminarConnector;
 import io.laminarplatform.connector.ConnectorRegistry;
@@ -90,8 +89,7 @@ class BigtableConnectorTest extends ConnectorTestHarness {
     @BeforeEach
     void setUp() {
         targetRegistry = new TargetRegistry();
-        SecretsManagerCredentialResolver credentialResolver = mock(SecretsManagerCredentialResolver.class);
-        when(credentialResolver.resolve(any())).thenReturn(new BigtableCredentials(null));
+        CredentialResolver<BigtableCredentials> credentialResolver = ref -> new BigtableCredentials(null);
 
         connector = new BigtableConnector(targetRegistry, credentialResolver,
                 new AwsClientProvider(AnonymousCredentialsProvider.create(), AnonymousCredentialsProvider.create(),
@@ -133,7 +131,7 @@ class BigtableConnectorTest extends ConnectorTestHarness {
     @Test
     void registersItselfUnderGcpBigtableConnectorType() {
         ConnectorRegistry registry = new ConnectorRegistry();
-        BigtableConnector self = new BigtableConnector(new TargetRegistry(), mock(SecretsManagerCredentialResolver.class),
+        BigtableConnector self = new BigtableConnector(new TargetRegistry(), ref -> null,
                 new AwsClientProvider(AnonymousCredentialsProvider.create(), AnonymousCredentialsProvider.create(),
                 "test-staging-bucket", "us-east-1"),
                 registry, new ObjectMapper());
@@ -162,6 +160,32 @@ class BigtableConnectorTest extends ConnectorTestHarness {
         assertThat(result.getSourceCount()).isEqualTo(3);
         assertThat(result.getDestCount()).isEqualTo(3);
         assertThat(result.isValidationMismatch()).isFalse();
+    }
+
+    @Test
+    void aChecksumFindsAChangedCellThatTheRowCountMisses() throws IOException {
+        createTableIn(SOURCE_INSTANCE_ID, "cells");
+        createTableIn(DEST_INSTANCE_ID, "cells");
+        for (String instance : List.of(SOURCE_INSTANCE_ID, DEST_INSTANCE_ID)) {
+            setCell(instance, "row-1", "same");
+            setCell(instance, "row-2", "same");
+        }
+        WorkUnit unit = validateUnit("cells").toBuilder().checksum(true).build();
+        assertThat(connector.execute(unit, dispatchParams()).getItemsDiffering()).isZero();
+
+        setCell(DEST_INSTANCE_ID, "row-2", "changed");
+
+        WorkUnitResult result = connector.execute(unit, dispatchParams());
+        assertThat(result.getItemsDiffering()).isEqualTo(1);
+        assertThat(result.getDestCount()).isEqualTo(result.getSourceCount()).isEqualTo(2);
+    }
+
+    private static void setCell(String instanceId, String row, String value) throws IOException {
+        try (BigtableDataClient client = BigtableDataClient.create(BigtableDataSettings
+                .newBuilderForEmulator(BIGTABLE.getHost(), BIGTABLE.getEmulatorPort()).setProjectId(PROJECT_ID)
+                .setInstanceId(instanceId).setCredentialsProvider(NoCredentialsProvider.create()).build())) {
+            client.mutateRow(RowMutation.create(TableId.of("cells"), row).setCell(COLUMN_FAMILY, "col", 1_000L, value));
+        }
     }
 
     @Test

@@ -20,6 +20,8 @@ public class WorkUnitResult {
     boolean validationMismatch;
     long sourceCount;
     long destCount;
+    /** Set only when the contents were compared: 0 if they match, otherwise at least how many items differ. */
+    Long itemsDiffering;
 
     String failureReason;
 
@@ -45,6 +47,14 @@ public class WorkUnitResult {
 
     @Builder.Default
     Optional<String> jobId = Optional.empty();
+
+    /** The result of a VALIDATE with checksum set. */
+    public static WorkUnitResult compared(ContentDigest source, ContentDigest dest) {
+        long differing = ContentDigest.differingItems(source, dest);
+        return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS)
+                .sourceCount(source.count()).destCount(dest.count())
+                .itemsDiffering(differing).validationMismatch(differing > 0).build();
+    }
 
     public static WorkUnitResult unsupported(String connectorType, WorkUnit unit) {
         return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)

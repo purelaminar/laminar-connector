@@ -1,9 +1,6 @@
 package io.laminarplatform.connector.postgresql;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
 
 import java.util.Map;
 
@@ -19,6 +16,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jdk8.Jdk8Module;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 
+import io.laminarplatform.connector.CredentialResolver;
 import io.laminarplatform.connector.aws.AwsClientProvider;
 import io.laminarplatform.connector.ConnectorRegistry;
 import io.laminarplatform.connector.WorkUnitResult;
@@ -48,8 +46,7 @@ class PostgreSQLSubprocessIsolationHarnessTest {
     @BeforeEach
     void setUp() {
         TargetRegistry targetRegistry = new TargetRegistry();
-        SecretsManagerCredentialResolver credentialResolver = mock(SecretsManagerCredentialResolver.class);
-        when(credentialResolver.resolve(any())).thenReturn(new PostgreSQLCredentials("postgres", "postgres"));
+        CredentialResolver<PostgreSQLCredentials> credentialResolver = ref -> new PostgreSQLCredentials("postgres", "postgres");
 
         FeatureFlags featureFlagStore = (flag, subject) -> PostgreSQLConnector.SUBPROCESS_ISOLATION_FLAG.equals(flag);
 
@@ -100,6 +97,11 @@ class PostgreSQLSubprocessIsolationHarnessTest {
         assertThat(result.getOutcome()).isEqualTo(WorkUnitOutcome.SUCCESS);
         assertThat(result.getSourceCount()).isEqualTo(1);
         assertThat(result.getSourceCount()).isEqualTo(result.getDestCount());
+        assertThat(result.getItemsDiffering()).isNull();
+
+        WorkUnitResult checksum = connector.execute(validateUnit.toBuilder().checksum(true).build(), null);
+        assertThat(checksum.getFailureReason()).isNull();
+        assertThat(checksum.getItemsDiffering()).isZero();
     }
 
     @Test

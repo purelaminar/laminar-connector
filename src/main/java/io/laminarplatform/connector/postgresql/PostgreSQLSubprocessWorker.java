@@ -1,8 +1,5 @@
 package io.laminarplatform.connector.postgresql;
 
-import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
@@ -11,33 +8,33 @@ import java.sql.Statement;
 import java.time.Instant;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Function;
 
 import io.laminarplatform.connector.HealthStatus;
+import io.laminarplatform.connector.JdbcConnector;
+import io.laminarplatform.connector.SqlDump;
 import io.laminarplatform.connector.TelemetrySample;
 import io.laminarplatform.connector.WorkUnitResult;
+import io.laminarplatform.connector.spi.WorkUnit;
+import io.laminarplatform.connector.spi.WorkUnitOutcome;
 import io.laminarplatform.connector.subprocess.ConnectorProcessSupervisor;
 import io.laminarplatform.connector.subprocess.ConnectorSubprocessWorker;
 import io.laminarplatform.connector.subprocess.SubprocessCredentials;
-import io.laminarplatform.connector.spi.WorkUnitOutcome;
-import io.laminarplatform.connector.spi.WorkUnit;
 import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
-import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
-import software.amazon.awssdk.services.s3.model.GetObjectRequest;
-import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 
 public class PostgreSQLSubprocessWorker implements ConnectorSubprocessWorker {
-
-    private static final String S3_KEY_PREFIX = "postgresql/";
 
     @Override
     public WorkUnitResult execute(WorkUnit unit, Map<String, String> sourceConnectionConfig,
             SubprocessCredentials sourceCredentials, Map<String, String> destConnectionConfig,
             SubprocessCredentials destCredentials) {
         return switch (unit.getType()) {
-            case EXPORT -> doExport(unit, sourceConnectionConfig, sourceCredentials);
-            case IMPORT -> doImport(unit, destConnectionConfig, destCredentials);
+            case EXPORT -> inStaging(staging -> staging.export(unit, file -> tool("pg_dump", sourceConnectionConfig,
+                    sourceCredentials, "-t", unit.getTableName(), "-f", file.toString())));
+            case IMPORT -> inStaging(staging -> staging.load(unit, file -> tool("psql", destConnectionConfig,
+                    destCredentials, "-f", file.toString())));
             case VALIDATE -> doValidate(unit, sourceConnectionConfig, sourceCredentials, destConnectionConfig, destCredentials);
             case REMEDIATE -> doRemediate(unit, sourceConnectionConfig, sourceCredentials);
             case RIGHTSIZE -> unsupported("RIGHTSIZE");
@@ -58,96 +55,33 @@ public class PostgreSQLSubprocessWorker implements ConnectorSubprocessWorker {
 
     @Override
     public Optional<TelemetrySample> readTelemetry(Map<String, String> connectionConfig, SubprocessCredentials credentials) {
-        try (Connection connection = connect(connectionConfig, credentials);
-                Statement statement = connection.createStatement();
-                ResultSet rs = statement.executeQuery(
-                        "SELECT EXTRACT(EPOCH FROM (NOW() - pg_last_xact_replay_timestamp())) AS lag_seconds")) {
-            double lagSeconds = rs.next() ? rs.getDouble("lag_seconds") : 0.0;
-            return Optional.of(TelemetrySample.builder().feedDelayMs(lagSeconds * 1000.0).capturedAt(Instant.now()).build());
+        try (Connection connection = connect(connectionConfig, credentials); Statement statement = connection.createStatement()) {
+            return Optional.of(TelemetrySample.builder().feedDelayMs(PostgreSQLConnector.lagMs(statement))
+                    .capturedAt(Instant.now()).build());
         } catch (SQLException e) {
             return Optional.empty();
         }
     }
 
-    private WorkUnitResult doExport(WorkUnit unit, Map<String, String> config, SubprocessCredentials credentials) {
-        try {
-            Path dumpFile = Files.createTempFile("laminar-pgdump-", ".sql");
-            ProcessBuilder builder = new ProcessBuilder("pg_dump",
-                    "-h", config.get("host"), "-p", config.get("port"),
-                    "-U", credentials.username(), "-d", config.get("database"),
-                    "-t", unit.getTableName(), "-f", dumpFile.toString());
-            builder.environment().put("PGPASSWORD", credentials.password());
-            Process process = builder.start();
-            long pid = process.pid();
-            int exitCode = process.waitFor();
-            if (exitCode != 0) {
-                Files.deleteIfExists(dumpFile);
-                return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
-                        .failureReason("pg_dump exited with code " + exitCode)
-                        .jobId(Optional.of(String.valueOf(pid))).build();
-            }
-
-            try (S3Client s3 = buildS3Client()) {
-                String key = s3Key(unit);
-                s3.putObject(PutObjectRequest.builder().bucket(stagingBucket()).key(key).build(),
-                        RequestBody.fromFile(dumpFile));
-                Files.deleteIfExists(dumpFile);
-                return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS)
-                        .exportArn("s3://" + stagingBucket() + "/" + key)
-                        .jobId(Optional.of(String.valueOf(pid))).build();
-            }
-        } catch (IOException | InterruptedException e) {
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
-            throw new IllegalStateException("pg_dump failed for table " + unit.getTableName(), e);
-        }
+    private static ProcessBuilder tool(String name, Map<String, String> config, SubprocessCredentials login, String... options) {
+        return PostgreSQLConnector.tool(name, config.get("host"), config.get("port"), config.get("database"),
+                login.username(), login.password(), options);
     }
 
-    private WorkUnitResult doImport(WorkUnit unit, Map<String, String> config, SubprocessCredentials credentials) {
-        try {
-            Path dumpFile = Files.createTempFile("laminar-pgimport-", ".sql");
-            Files.delete(dumpFile);
-            try (S3Client s3 = buildS3Client()) {
-                s3.getObject(GetObjectRequest.builder()
-                        .bucket(stagingBucket()).key(s3Key(unit)).build(), dumpFile);
-            }
-
-            ProcessBuilder builder = new ProcessBuilder("psql",
-                    "-h", config.get("host"), "-p", config.get("port"),
-                    "-U", credentials.username(), "-d", config.get("database"),
-                    "-f", dumpFile.toString());
-            builder.environment().put("PGPASSWORD", credentials.password());
-            Process process = builder.start();
-            long pid = process.pid();
-            int exitCode = process.waitFor();
-            Files.deleteIfExists(dumpFile);
-
-            if (exitCode != 0) {
-                return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
-                        .failureReason("psql exited with code " + exitCode)
-                        .jobId(Optional.of(String.valueOf(pid))).build();
-            }
-            return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS)
-                    .jobId(Optional.of(String.valueOf(pid))).build();
-        } catch (IOException | InterruptedException e) {
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
-            throw new IllegalStateException("psql import failed for table " + unit.getTableName(), e);
+    private WorkUnitResult inStaging(Function<SqlDump, WorkUnitResult> work) {
+        try (S3Client s3 = buildS3Client()) {
+            return work.apply(new SqlDump(s3, stagingBucket(), PostgreSQLConnector.S3_PREFIX));
         }
     }
 
     private WorkUnitResult doValidate(WorkUnit unit, Map<String, String> sourceConfig, SubprocessCredentials sourceCredentials,
             Map<String, String> destConfig, SubprocessCredentials destCredentials) {
-        long sourceCount = rowCount(sourceConfig, sourceCredentials, unit.getTableName());
-        long destCount = rowCount(destConfig, destCredentials, unit.getTableName());
-        return WorkUnitResult.builder()
-                .outcome(WorkUnitOutcome.SUCCESS)
-                .validationMismatch(sourceCount != destCount)
-                .sourceCount(sourceCount)
-                .destCount(destCount)
-                .build();
+        try {
+            return JdbcConnector.validate(PostgreSQLConnector.DIALECT, () -> connect(sourceConfig, sourceCredentials),
+                    () -> connect(destConfig, destCredentials), unit);
+        } catch (SQLException e) {
+            return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED).failureReason(e.getMessage()).build();
+        }
     }
 
     private WorkUnitResult doRemediate(WorkUnit unit, Map<String, String> config, SubprocessCredentials credentials) {
@@ -165,17 +99,6 @@ public class PostgreSQLSubprocessWorker implements ConnectorSubprocessWorker {
             return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS).opsCompleted(affected).build();
         } catch (SQLException e) {
             return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED).failureReason(e.getMessage()).build();
-        }
-    }
-
-    private long rowCount(Map<String, String> config, SubprocessCredentials credentials, String tableName) {
-        try (Connection connection = connect(config, credentials);
-                Statement statement = connection.createStatement();
-                ResultSet rs = statement.executeQuery("SELECT COUNT(*) FROM "
-                        + io.laminarplatform.connector.JdbcCopy.quote(PostgreSQLConnector.DIALECT, tableName))) {
-            return rs.next() ? rs.getLong(1) : 0L;
-        } catch (SQLException e) {
-            throw new IllegalStateException("Unable to count rows in " + tableName, e);
         }
     }
 
@@ -203,10 +126,6 @@ public class PostgreSQLSubprocessWorker implements ConnectorSubprocessWorker {
             throw new IllegalStateException(name + " is not set in the connector subprocess environment");
         }
         return value;
-    }
-
-    private String s3Key(WorkUnit unit) {
-        return S3_KEY_PREFIX + unit.getOperationId() + "/" + unit.getTableName() + ".sql";
     }
 
     private WorkUnitResult unsupported(String workUnitType) {
