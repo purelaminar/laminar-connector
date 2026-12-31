@@ -1,0 +1,30 @@
+// The contract between Laminar and a connector. laminar-core runs on this same jar, so a connector built
+// against it loads there. Keep it free of Spring and database drivers.
+plugins {
+    id 'java-library'
+    id 'maven-publish'
+    id 'io.freefair.lombok'
+}
+
+dependencies {
+    api platform('org.springframework.boot:spring-boot-dependencies:3.2.0')
+    api 'com.fasterxml.jackson.core:jackson-databind'
+    implementation 'org.apache.commons:commons-lang3:3.13.0'
+
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.10.0'
+    testImplementation 'org.assertj:assertj-core'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+base {
+    archivesName = 'laminar-connector-api'
+}
+
+publishing {
+    publications {
+        mavenJava(MavenPublication) {
+            artifactId = 'laminar-connector-api'
+            from components.java
+        }
+    }
+}

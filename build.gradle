@@ -4,14 +4,44 @@ plugins {
     id 'io.freefair.lombok' version '8.4'
 }
 
-group = 'io.laminarplatform'
-version = '0.1.0-SNAPSHOT'
+allprojects {
+    group = 'io.laminarplatform'
+    version = '0.2.0'
 
-repositories {
-    mavenCentral()
+    repositories {
+        mavenCentral()
+    }
+
+    plugins.withType(JavaPlugin) {
+        java {
+            sourceCompatibility = JavaVersion.VERSION_17
+            targetCompatibility = JavaVersion.VERSION_17
+            withSourcesJar()
+        }
+        tasks.withType(JavaCompile).configureEach {
+            options.compilerArgs << '-Xlint:all' << '-Werror'
+        }
+        tasks.withType(AbstractArchiveTask).configureEach { // the same source gives the same jar
+            preserveFileTimestamps = false
+            reproducibleFileOrder = true
+        }
+        test {
+            useJUnitPlatform {
+                // Testcontainers tests need a Docker socket: ./gradlew test -PexcludeTestcontainers to skip them.
+                if (project.hasProperty('excludeTestcontainers')) {
+                    excludeTags 'testcontainers'
+                }
+            }
+            testLogging {
+                events 'failed'
+                exceptionFormat 'full'
+            }
+        }
+    }
 }
 
 dependencies {
+    api project(':api')
     api platform('org.springframework.boot:spring-boot-dependencies:3.2.0')
     api platform('software.amazon.awssdk:bom:2.21.0')
     api platform('com.google.cloud:libraries-bom:26.43.0')
@@ -65,28 +95,5 @@ publishing {
         mavenJava(MavenPublication) {
             from components.java
         }
-    }
-}
-
-java {
-    sourceCompatibility = JavaVersion.VERSION_17
-    targetCompatibility = JavaVersion.VERSION_17
-    withSourcesJar()
-}
-
-tasks.withType(JavaCompile).configureEach {
-    options.compilerArgs << '-Xlint:all' << '-Werror'
-}
-
-test {
-    useJUnitPlatform {
-        // Testcontainers tests need a Docker socket: ./gradlew test -PexcludeTestcontainers to skip them.
-        if (project.hasProperty('excludeTestcontainers')) {
-            excludeTags 'testcontainers'
-        }
-    }
-    testLogging {
-        events 'failed'
-        exceptionFormat 'full'
     }
 }

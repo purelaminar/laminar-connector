@@ -29,6 +29,7 @@ import io.laminarplatform.connector.ProbeShape;
 import io.laminarplatform.connector.RateController;
 import io.laminarplatform.connector.TelemetrySample;
 import io.laminarplatform.connector.WorkUnitResult;
+import io.laminarplatform.connector.spi.MigrationMode;
 import io.laminarplatform.connector.spi.WorkUnitOutcome;
 import io.laminarplatform.connector.spi.WorkUnit;
 import io.laminarplatform.connector.dynamodb.support.ExportResponse;
@@ -84,6 +85,7 @@ public class DynamoDBConnector implements LaminarConnector {
     @Override
     public CapabilitySet declareCapabilities() {
         return CapabilitySet.builder()
+                .migrationModes(List.of(MigrationMode.EXPORT_IMPORT, MigrationMode.ITEM_COPY))
                 .supportsOutOfBandTelemetry(false)
                 .supportsMultiBottleneckReporting(false)
                 .supportedProbeShapes(List.of(ProbeShape.READ_PROBE, ProbeShape.WRITE_PROBE))

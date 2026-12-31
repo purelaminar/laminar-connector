@@ -1,7 +1,0 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<testsuite name="io.laminarplatform.connector.mongodb.MongoCopyCursorTest" tests="1" skipped="0" failures="0" errors="0" timestamp="2026-12-10T04:40:12" hostname="Mobolajis-MacBook-Pro.local" time="0.016">
-  <properties/>
-  <testcase name="resumesAfterTheIdKeepingItsTypeAndRereadsIdsOfOtherTypes()" classname="io.laminarplatform.connector.mongodb.MongoCopyCursorTest" time="0.016"/>
-  <system-out><![CDATA[]]></system-out>
-  <system-err><![CDATA[]]></system-err>
-</testsuite>

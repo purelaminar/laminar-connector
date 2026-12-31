@@ -1,8 +1,0 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<testsuite name="io.laminarplatform.connector.dynamodb.DynamoScanCursorTest" tests="2" skipped="0" failures="0" errors="0" timestamp="2026-12-10T04:40:11" hostname="Mobolajis-MacBook-Pro.local" time="0.013">
-  <properties/>
-  <testcase name="theItemsPrimaryKeyRoundTripsAsAnExclusiveStartKey()" classname="io.laminarplatform.connector.dynamodb.DynamoScanCursorTest" time="0.012"/>
-  <testcase name="anItemWithoutItsKeyGetsNoCursor()" classname="io.laminarplatform.connector.dynamodb.DynamoScanCursorTest" time="0.001"/>
-  <system-out><![CDATA[]]></system-out>
-  <system-err><![CDATA[]]></system-err>
-</testsuite>

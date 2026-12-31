@@ -36,6 +36,7 @@ import io.laminarplatform.connector.RemediationAction;
 import io.laminarplatform.connector.ReversibilityTier;
 import io.laminarplatform.connector.TelemetrySample;
 import io.laminarplatform.connector.WorkUnitResult;
+import io.laminarplatform.connector.spi.MigrationMode;
 import io.laminarplatform.connector.spi.WorkUnitOutcome;
 import io.laminarplatform.connector.spi.WorkUnit;
 import io.laminarplatform.connector.spi.Target;
@@ -77,6 +78,7 @@ public class MySQLConnector implements LaminarConnector {
     @Override
     public CapabilitySet declareCapabilities() {
         return CapabilitySet.builder()
+                .migrationModes(List.of(MigrationMode.EXPORT_IMPORT, MigrationMode.ITEM_COPY))
                 .supportsOutOfBandTelemetry(true)
                 .supportsMultiBottleneckReporting(false)
                 .supportedProbeShapes(List.of(ProbeShape.READ_PROBE))

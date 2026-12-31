@@ -32,8 +32,13 @@ There's no published artifact yet. Build from source:
 ```sh
 ./gradlew build                          # compile + full test suite (needs Docker)
 ./gradlew test -PexcludeTestcontainers   # unit tests only, no Docker
-./gradlew publishToMavenLocal            # then depend on io.laminarplatform:laminar-connector:0.1.0-SNAPSHOT
+./gradlew publishToMavenLocal            # installs both artifacts below, version 0.2.0
 ```
+
+| Artifact | What it is |
+|---|---|
+| `io.laminarplatform:laminar-connector-api` | The interface and the types it uses. No Spring, no database drivers. All you need to write a connector |
+| `io.laminarplatform:laminar-connector` | The connectors listed above, built on that interface |
 
 ## Core concepts
 
@@ -153,18 +158,67 @@ Implement `RateController` to supply your own control policy, or use `RateContro
 
 ## Writing a connector
 
+Depend on `laminar-connector-api` and implement two methods:
+
 ```java
-public interface LaminarConnector {
-    CapabilitySet declareCapabilities();
-    default CapabilityManifest capabilityManifest() { return null; }
-    WorkUnitResult execute(WorkUnit unit, DispatchParams params);
-    Optional<TelemetrySample> readTelemetry();
-    JobStatus queryJobStatus(String jobId);
-    HealthStatus healthCheck();
+package com.acme;
+
+import java.util.List;
+import java.util.Map;
+
+import io.laminarplatform.connector.*;
+import io.laminarplatform.connector.spi.*;
+
+public class AcmeConnector implements LaminarConnector {
+
+    private final TargetRegistry targets;
+    private final CredentialResolver<Map<String, Object>> credentials;
+
+    public AcmeConnector(TargetRegistry targets, CredentialResolver<Map<String, Object>> credentials) {
+        this.targets = targets;
+        this.credentials = credentials;
+    }
+
+    @Override
+    public CapabilitySet declareCapabilities() {
+        return CapabilitySet.builder()
+                .migrationModes(List.of(MigrationMode.ITEM_COPY))
+                .supportedProbeShapes(List.of())
+                .maxConcurrentOps(10)
+                .build();
+    }
+
+    @Override
+    public WorkUnitResult execute(WorkUnit unit, DispatchParams params) {
+        Target source = targets.require(unit.getSourceConnectionRef());
+        Map<String, Object> login = credentials.resolve(source.getCredentialRef());
+        return switch (unit.getType()) {
+            // case COPY -> copy the table; AdaptiveBatchPump writes the batches at the speed params asks for
+            // case VALIDATE -> set sourceCount and destCount
+            default -> WorkUnitResult.unsupported("ACME_DB", unit);
+        };
+    }
 }
 ```
 
-- `declareCapabilities()` lists the probe shapes, remediation actions and maximum concurrency the connector supports.
+For `ITEM_COPY`, Laminar sends each table a `COPY` work unit and then a `VALIDATE`. For `EXPORT_IMPORT` it sends
+`EXPORT`, `IMPORT` and `VALIDATE`. Return `FAILED` with a `failureReason` for anything you did not do.
+
+**Running it in Laminar.** Laminar runs on this same API, so a connector built against it can be installed from
+Laminar's marketplace once the operator has reviewed and signed it. Ship one jar with your own libraries inside
+and `laminar-connector-api` left out. Laminar calls only the constructor, which may take the two types shown
+above, then `declareCapabilities()` and `execute()`. Describe the connector in the jar's manifest:
+
+| Attribute | Example |
+|---|---|
+| `Laminar-Connector-Type` | `ACME_DB` |
+| `Laminar-Connector-Class` | `com.acme.AcmeConnector` |
+| `Implementation-Vendor` | `Acme` |
+| `Implementation-Version` | `1.0` |
+
+The other methods are optional. Laminar does not call them; they are for programs that use this library directly:
+
+- `readTelemetry()`, `queryJobStatus(jobId)` and `healthCheck()` report on a running connector.
 - `capabilityManifest()` is the permission set it is allowed to use. `ConnectorRegistry.register` rejects a connector whose capabilities exceed its manifest.
 - For subprocess isolation, implement `subprocess.ConnectorSubprocessWorker` and run it through `ConnectorProcessSupervisor`. This runs connector code in a separate, memory- and CPU-limited JVM, and credentials reach it only through the environment. See `PostgreSQLSubprocessWorker`.
 

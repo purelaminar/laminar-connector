@@ -1,9 +1,0 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<testsuite name="io.laminarplatform.connector.subprocess.ConnectorSandboxTest" tests="2" skipped="0" failures="0" errors="0" timestamp="2026-12-10T04:40:35" hostname="Mobolajis-MacBook-Pro.local" time="0.001">
-  <properties/>
-  <testcase name="wrapWithSystemdRunProducesTheExpectedCommandShape()" classname="io.laminarplatform.connector.subprocess.ConnectorSandboxTest" time="0.001"/>
-  <testcase name="isAvailableOnlyWhenTheRealWrappedCommandRuns()" classname="io.laminarplatform.connector.subprocess.ConnectorSandboxTest" time="0.0"/>
-  <system-out><![CDATA[]]></system-out>
-  <system-err><![CDATA[[Test worker] WARN io.laminarplatform.connector.subprocess.ConnectorSandbox - Connector subprocess sandboxing (systemd-run --scope: seccomp address-family restriction + cgroups memory/CPU limits) is not available on this host. Isolated connector subprocesses run OS-unconfined. ConnectorProcessSupervisor's process- and credential-environment isolation still applies; there is no kernel-enforced boundary on top. Expected on local macOS/Windows dev and any Linux without systemd, including this project's own Alpine-based Docker image. See HANDOFF.md.
-]]></system-err>
-</testsuite>
