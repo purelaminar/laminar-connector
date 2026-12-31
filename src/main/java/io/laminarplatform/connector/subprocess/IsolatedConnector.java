@@ -88,6 +88,8 @@ public final class IsolatedConnector implements LaminarConnector {
         thread.setDaemon(true);
         return thread;
     });
+    /** A sandboxed process has its own copy of the jar, in the directory it is started in. */
+    private static final String OWN_JAR = "connector.jar";
     private static final int EXIT_TIMEOUT_SECONDS = 5;
     private static final int OUT_OF_MEMORY = 3; // what -XX:+ExitOnOutOfMemoryError exits with
     private static final String BOOT_LAUNCHER = "org.springframework.boot.loader.launch.PropertiesLauncher";
@@ -110,7 +112,8 @@ public final class IsolatedConnector implements LaminarConnector {
         this.limits = limits;
         Event described;
         try {
-            described = run(start(List.of(), Map.of(), null, null), null);
+            Path jar = jar();
+            described = run(start(jar, List.of(), Map.of(), null, null), jar, null);
         } catch (IOException e) {
             throw new IllegalArgumentException(code.className() + " did not start in its own process: " + e.getMessage()
                     + (limits.sandbox() ? ". If nothing else explains it: " + Sandbox.NEEDS : ""), e);
@@ -162,9 +165,10 @@ public final class IsolatedConnector implements LaminarConnector {
             }
             DispatchParams dispatch = params == null ? DispatchParams.builder().concurrency(1).build() : params;
             RateController controller = dispatch.getRateController();
-            Event last = run(start(used, logins, unit, new Params(dispatch.getConcurrency(), dispatch.getIssueRateOpsPerSec(),
+            Path jar = jar();
+            Event last = run(start(jar, used, logins, unit, new Params(dispatch.getConcurrency(), dispatch.getIssueRateOpsPerSec(),
                     dispatch.getLeaseTimeout(), dispatch.getResumeAfter(), controller == null ? null
-                            : new Controller(controller.concurrency(), controller.maxConcurrency()))), dispatch);
+                            : new Controller(controller.concurrency(), controller.maxConcurrency()))), jar, dispatch);
             if (last.result() != null) {
                 return last.result();
             }
@@ -178,17 +182,21 @@ public final class IsolatedConnector implements LaminarConnector {
         return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED).failureReason(reason).build();
     }
 
-    private Start start(List<Target> used, Map<String, JsonNode> logins, WorkUnit unit, Params params) {
+    private Path jar() {
+        return code.jar() == null ? null : code.jar().get().toAbsolutePath();
+    }
+
+    private Start start(Path jar, List<Target> used, Map<String, JsonNode> logins, WorkUnit unit, Params params) {
         Map<String, String> properties = System.getProperties().stringPropertyNames().stream()
                 .filter(name -> KEPT_PROPERTIES.stream().anyMatch(name::startsWith))
                 .collect(Collectors.toMap(name -> name, System::getProperty));
-        String jar = code.jar() == null ? null : code.jar().get().toAbsolutePath().toString();
-        return new Start(code.className(), jar, properties, used, logins, unit, params);
+        String path = jar == null ? null : limits.sandbox() ? OWN_JAR : jar.toString();
+        return new Start(code.className(), path, properties, used, logins, unit, params);
     }
 
     /** Returns the process's last event. params is null when only asking what the connector can do. */
-    private Event run(Start start, DispatchParams params) throws IOException {
-        Process process = launch(start.jar());
+    private Event run(Start start, Path jar, DispatchParams params) throws IOException {
+        Process process = launch(jar);
         RateController controller = params == null ? null : params.getRateController();
         Watch watch = new Watch(process, controller, params == null ? DESCRIBE_LIMIT : limits.firstProgress());
         ScheduledFuture<?> watching = WATCHDOG.scheduleWithFixedDelay(watch::check, 1, 1, TimeUnit.SECONDS);
@@ -256,16 +264,20 @@ public final class IsolatedConnector implements LaminarConnector {
         }
     }
 
-    private Process launch(String jar) throws IOException {
+    private Process launch(Path jar) throws IOException {
         ProcessBuilder builder = new ProcessBuilder().redirectError(ProcessBuilder.Redirect.INHERIT);
         builder.environment().keySet().retainAll(KEPT_ENVIRONMENT);
         if (!limits.sandbox()) {
-            return builder.command(command(null, jar)).start();
+            return builder.command(command(null)).start();
         }
         Path directory = Files.createTempDirectory("laminar-connector-").toRealPath();
         builder.environment().put("TMPDIR", directory.toString());
         try {
-            Process process = builder.command(command(directory, jar)).directory(directory.toFile()).start();
+            if (jar != null) {
+                // Landlock cannot open up a file on every file system, such as a folder that Docker Desktop shares.
+                Files.copy(jar, directory.resolve(OWN_JAR));
+            }
+            Process process = builder.command(command(directory)).directory(directory.toFile()).start();
             process.onExit().thenRun(() -> Sandbox.delete(directory));
             return process;
         } catch (IOException e) {
@@ -303,13 +315,12 @@ public final class IsolatedConnector implements LaminarConnector {
     }
 
     /** directory is the only place the process may write, or null if it has no sandbox. */
-    private List<String> command(Path directory, String jar) {
+    private List<String> command(Path directory) {
         List<Path> classPath = Stream.of(System.getProperty("java.class.path").split(File.pathSeparator))
                 .map(entry -> Path.of(entry).toAbsolutePath()).toList();
         List<String> command = new ArrayList<>(limits.wrapper());
         if (directory != null) {
-            command.addAll(Sandbox.command(directory,
-                    Stream.concat(classPath.stream(), Stream.ofNullable(jar).map(Path::of)).toList()));
+            command.addAll(Sandbox.command(directory, classPath));
         }
         command.addAll(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 // The serial collector copies and compares at least as fast as Java's default here, in less memory.

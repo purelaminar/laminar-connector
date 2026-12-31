@@ -43,6 +43,7 @@ class SandboxTest {
                 "read /tmp/upload = " + REFUSED, "write /tmp/new = " + REFUSED, "write /home/app/new = " + REFUSED,
                 "environment of the host = " + REFUSED, "memory of the host = " + REFUSED, "files of the host = " + REFUSED, "run /bin/busybox = refused: ")
                 .doesNotContain("hunter2");
+        assertThat(sandboxed).as("its copy of the jar, which here is the log").contains("read connector.jar = event log");
         assertThat(sandboxed).contains("temp  = /tmp/laminar-connector-", "lookup localhost = localhost/127.0.0.1",
                 "tls  = Default", "leave /data = link", "still in /data: [/data/log]", "left in /tmp: [upload]");
     }
@@ -79,14 +80,14 @@ class SandboxTest {
         public static void main(String[] args) throws Exception {
             IsolatedConnector connector;
             try {
-                connector = new IsolatedConnector(new Code(FakeConnector.class.getName(), null), new TargetRegistry(),
+                connector = new IsolatedConnector(new Code(FakeConnector.class.getName(), () -> Path.of("/data/log")), new TargetRegistry(),
                         ref -> Map.of(), new Limits("64m", Boolean.parseBoolean(args[0]), Duration.ofHours(1), Duration.ofHours(1), List.of()));
             } catch (IllegalArgumentException e) {
                 System.out.println(e.getMessage());
                 return;
             }
             long pid = ProcessHandle.current().pid();
-            for (String attempt : List.of("read /data/log", "write /data/new", "list /data", "read /etc/secret", "read /tmp/upload",
+            for (String attempt : List.of("read connector.jar", "read /data/log", "write /data/new", "list /data", "read /etc/secret", "read /tmp/upload",
                     "write /tmp/new", "write /home/app/new", "run /bin/busybox", "temp ", "lookup localhost", "tls ", "leave /data",
                     "write /data/log", "delete /data/log")) {
                 System.out.println(attempt + " = " + attempt(connector, attempt));

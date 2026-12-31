@@ -9,9 +9,9 @@ import java.util.stream.Collectors;
 import io.laminarplatform.connector.subprocess.ConnectorOp;
 
 /**
- * What a connector is allowed to do. Declared per connector (in code for built-ins, as
- * {@code <artifact>.manifest.json} in an air-gap bundle) and compared against what the connector
- * actually asks for: {@link #requestedBy} at load, and each subprocess IPC op at run time.
+ * What a connector is allowed to do. The connector declares it itself, in capabilityManifest(),
+ * and ConnectorRegistry compares it with what the connector asks for, {@link #requestedBy}, before
+ * registering it. A signature over a connector's jar therefore covers its permissions too.
  * Missing JSON fields deserialize to empty sets / 0, so an incomplete manifest grants nothing.
  */
 public record CapabilityManifest(String connectorType, Set<ConnectorOp> ops, Set<ProbeShape> probeShapes,
