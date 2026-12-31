@@ -18,26 +18,19 @@ import io.laminarplatform.connector.CapabilitySet;
 import io.laminarplatform.connector.ConnectorRegistry;
 import io.laminarplatform.connector.CredentialResolver;
 import io.laminarplatform.connector.DispatchParams;
-import io.laminarplatform.connector.HealthStatus;
 import io.laminarplatform.connector.JdbcConnector;
 import io.laminarplatform.connector.JdbcCopy;
 import io.laminarplatform.connector.ProbeShape;
 import io.laminarplatform.connector.RemediationAction;
 import io.laminarplatform.connector.ReversibilityTier;
 import io.laminarplatform.connector.SqlDump;
-import io.laminarplatform.connector.TelemetrySample;
 import io.laminarplatform.connector.WorkUnitResult;
 import io.laminarplatform.connector.aws.AwsClientProvider;
-import io.laminarplatform.connector.spi.FeatureFlags;
 import io.laminarplatform.connector.spi.MigrationMode;
 import io.laminarplatform.connector.spi.Target;
 import io.laminarplatform.connector.spi.TargetRegistry;
 import io.laminarplatform.connector.spi.WorkUnit;
-import io.laminarplatform.connector.spi.WorkUnitOutcome;
-import io.laminarplatform.connector.spi.WorkUnitType;
 import io.laminarplatform.connector.subprocess.ConnectorOp;
-import io.laminarplatform.connector.subprocess.ConnectorProcessSupervisor;
-import io.laminarplatform.connector.subprocess.SubprocessCredentials;
 import org.apache.commons.lang3.ObjectUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.Validate;
@@ -49,7 +42,6 @@ public class PostgreSQLConnector extends JdbcConnector {
 
     public static final String CONNECTOR_TYPE = "POSTGRESQL";
     static final String S3_PREFIX = "postgresql";
-    static final String SUBPROCESS_ISOLATION_FLAG = "connector-subprocess-isolation-postgresql";
     static final JdbcCopy.Dialect DIALECT = new JdbcCopy.Dialect('"', 1_000,
             "SELECT GREATEST(c.reltuples, 0)::bigint, pg_total_relation_size(c.oid) FROM pg_class c"
                     + " WHERE c.relname = ? AND c.relkind IN ('r', 'p') AND pg_table_is_visible(c.oid) LIMIT 1",
@@ -60,31 +52,20 @@ public class PostgreSQLConnector extends JdbcConnector {
 
     /** Null means no EXPORT and IMPORT. */
     private final AwsClientProvider awsClientProvider;
-    private final FeatureFlags featureFlags;
-    /** Null means no process isolation. */
-    private final ConnectorProcessSupervisor supervisor;
 
-    private volatile PostgreSQLConnectionConfig lastUsedConfig;
-
-    /** Item copy only, in this process. */
+    /** Item copy only. */
     public PostgreSQLConnector(TargetRegistry targetRegistry, CredentialResolver<PostgreSQLCredentials> credentialResolver,
             ConnectorRegistry connectorRegistry) {
-        this(targetRegistry, credentialResolver, null, connectorRegistry, (flag, subject) -> false, null);
+        this(targetRegistry, credentialResolver, null, connectorRegistry);
     }
 
     @Autowired
     public PostgreSQLConnector(TargetRegistry targetRegistry, CredentialResolver<PostgreSQLCredentials> credentialResolver,
-            AwsClientProvider awsClientProvider, ConnectorRegistry connectorRegistry, FeatureFlags featureFlags,
-            ConnectorProcessSupervisor supervisor) {
+            AwsClientProvider awsClientProvider, ConnectorRegistry connectorRegistry) {
         super(CONNECTOR_TYPE, DIALECT, connectorRegistry);
         this.targetRegistry = targetRegistry;
         this.credentialResolver = credentialResolver;
         this.awsClientProvider = awsClientProvider;
-        this.featureFlags = featureFlags;
-        this.supervisor = supervisor;
-        if (supervisor != null) {
-            supervisor.permit(PostgreSQLSubprocessWorker.class.getName(), MANIFEST);
-        }
     }
 
     @Override
@@ -113,9 +94,6 @@ public class PostgreSQLConnector extends JdbcConnector {
 
     @Override
     protected WorkUnitResult run(WorkUnit unit, DispatchParams params) throws SQLException {
-        if (isIsolated(unit)) {
-            return runIsolated(unit);
-        }
         if (awsClientProvider == null) {
             return super.run(unit, params);
         }
@@ -150,53 +128,6 @@ public class PostgreSQLConnector extends JdbcConnector {
         return builder;
     }
 
-    /** Isolation keeps the drivers and logins of a flagged target out of this process. */
-    private boolean isIsolated(WorkUnit unit) {
-        if (supervisor == null) {
-            return false;
-        }
-        return switch (unit.getType()) {
-            case EXPORT -> isIsolated(unit.getSourceConnectionRef());
-            case REMEDIATE -> !remediationSql(unit.getAction()).isEmpty() && isIsolated(unit.getSourceConnectionRef());
-            case IMPORT -> isIsolated(unit.getDestConnectionRef());
-            case VALIDATE, COPY -> isIsolated(unit.getSourceConnectionRef()) || isIsolated(unit.getDestConnectionRef());
-            default -> false;
-        };
-    }
-
-    private boolean isIsolated(String connectionRef) {
-        return featureFlags.isEnabled(SUBPROCESS_ISOLATION_FLAG, resolveConfig(connectionRef).getCredentialRef());
-    }
-
-    private WorkUnitResult runIsolated(WorkUnit unit) {
-        if (unit.getType() == WorkUnitType.COPY) {
-            return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
-                    .failureReason("COPY is not available while subprocess isolation is on for this target").build();
-        }
-        PostgreSQLConnectionConfig source = unit.getType() == WorkUnitType.IMPORT ? null : resolveConfig(unit.getSourceConnectionRef());
-        PostgreSQLConnectionConfig dest = unit.getType() == WorkUnitType.IMPORT || unit.getType() == WorkUnitType.VALIDATE
-                ? resolveConfig(unit.getDestConnectionRef()) : null;
-        return supervisor.execute(PostgreSQLSubprocessWorker.class.getName(), unit,
-                source == null ? null : toWireMap(source), source == null ? null : loginFor(source),
-                dest == null ? null : toWireMap(dest), dest == null ? null : loginFor(dest));
-    }
-
-    @Override
-    public HealthStatus healthCheck() {
-        PostgreSQLConnectionConfig config = lastUsedConfig;
-        return config != null && featureFlags.isEnabled(SUBPROCESS_ISOLATION_FLAG, config.getCredentialRef())
-                ? supervisor.healthCheck(PostgreSQLSubprocessWorker.class.getName(), toWireMap(config), loginFor(config))
-                : super.healthCheck();
-    }
-
-    @Override
-    public Optional<TelemetrySample> readTelemetry() {
-        PostgreSQLConnectionConfig config = lastUsedConfig;
-        return config != null && featureFlags.isEnabled(SUBPROCESS_ISOLATION_FLAG, config.getCredentialRef())
-                ? supervisor.readTelemetry(PostgreSQLSubprocessWorker.class.getName(), toWireMap(config), loginFor(config))
-                : super.readTelemetry();
-    }
-
     @Override
     protected Optional<Double> replicationLagMs(Statement statement) throws SQLException {
         return Optional.of(lagMs(statement));
@@ -208,17 +139,6 @@ public class PostgreSQLConnector extends JdbcConnector {
             rs.next();
             return rs.getDouble(1) * 1_000;
         }
-    }
-
-    /** credentialRef never goes on the wire. The login reaches the child only through its environment. */
-    private static Map<String, String> toWireMap(PostgreSQLConnectionConfig config) {
-        return Map.of("host", config.getHost(), "port", String.valueOf(config.getPort()),
-                "database", config.getDatabase(), "sslMode", config.getSslMode());
-    }
-
-    private SubprocessCredentials loginFor(PostgreSQLConnectionConfig config) {
-        PostgreSQLCredentials credentials = credentialResolver.resolve(config.getCredentialRef());
-        return new SubprocessCredentials(credentials.getUsername(), credentials.getPassword());
     }
 
     @Override
@@ -261,14 +181,12 @@ public class PostgreSQLConnector extends JdbcConnector {
         Validate.isTrue(SAFE_HOST.matcher(host).matches(), "Invalid PostgreSQL host");
         Validate.isTrue(SAFE_DATABASE.matcher(database).matches(), "Invalid PostgreSQL database name");
         Validate.isTrue(SSL_MODES.contains(sslMode), "Invalid sslMode %s", sslMode);
-        PostgreSQLConnectionConfig resolved = PostgreSQLConnectionConfig.builder()
+        return PostgreSQLConnectionConfig.builder()
                 .host(host)
                 .port(port)
                 .database(database)
                 .credentialRef(target.getCredentialRef())
                 .sslMode(sslMode)
                 .build();
-        lastUsedConfig = resolved;
-        return resolved;
     }
 }

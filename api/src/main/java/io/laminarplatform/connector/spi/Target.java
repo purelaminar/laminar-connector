@@ -5,9 +5,11 @@ import java.util.Map;
 
 import lombok.Builder;
 import lombok.Value;
+import lombok.extern.jackson.Jacksonized;
 
 @Value
 @Builder
+@Jacksonized
 public class Target {
     String targetId;
     String tenantId;

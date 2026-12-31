@@ -54,7 +54,7 @@ There's no published artifact yet. Build from source:
 ```sh
 ./gradlew build                          # compile + full test suite (needs Docker)
 ./gradlew test -PexcludeTestcontainers   # unit tests only, no Docker
-./gradlew publishToMavenLocal            # installs both artifacts below, version 0.3.0
+./gradlew publishToMavenLocal            # installs both artifacts below, version 0.4.0
 ```
 
 | Artifact | What it is |
@@ -171,6 +171,23 @@ For `COPY`, the connector reads the source in key order and pushes batches throu
 
 Implement `RateController` to supply your own control policy, or use `RateController.fixed(n)` for constant concurrency.
 
+## Running a connector in its own process
+
+`IsolatedConnector` wraps another connector and runs each work unit in a new Java process. A crash or a memory leak then fails that work unit and nothing else.
+
+```java
+LaminarConnector postgres = new IsolatedConnector(
+        new IsolatedConnector.Code(PostgreSQLConnector.class.getName(), null), // or a class name and its jar
+        targets, credentials, new IsolatedConnector.Limits("512m", List.of()));
+```
+
+- **What the process gets:** the work unit, its source and destination targets, their logins (over stdin, never the environment or the command line), and `PATH`-like variables. Not the rest of the environment, and no other target.
+- **Direct copies work as usual.** The rate controller stays in your process and steers the copy from there.
+- **It is not a sandbox by itself.** The process runs as the same user, so hostile code could read the files your process can. To contain it, put a command in front with the second argument of `Limits`, such as `bwrap` or `sudo -u` with their options.
+- **Which connectors:** any whose public constructor takes only a `TargetRegistry`, a `CredentialResolver` and a `ConnectorRegistry`. That is PostgreSQL, MySQL, MongoDB, Oracle, Cassandra and Redis, for direct copy, and your own.
+- **Cost:** starting Java, up to a second or two for each work unit, and up to the heap limit plus Java's own overhead in memory for each one running.
+- `healthCheck()` and `readTelemetry()` report nothing, because no process is left running to ask.
+
 ## Writing a connector
 
 Depend on `laminar-connector-api` and implement two methods:
@@ -222,7 +239,7 @@ For `ITEM_COPY`, Laminar sends each table a `COPY` work unit and then a `VALIDAT
 
 **Running it in Laminar.** Laminar runs on this same API, so a connector built against it can be installed from
 Laminar's marketplace once the operator has reviewed and signed it. Ship one jar with your own libraries inside
-and `laminar-connector-api` left out. Laminar calls only the constructor, which may take the two types shown
+and `laminar-connector-api` left out. Laminar runs it with `IsolatedConnector`, so nothing it keeps in memory lasts from one work unit to the next. Laminar calls only the constructor, which may take the two types shown
 above, then `declareCapabilities()` and `execute()`. Describe the connector in the jar's manifest:
 
 | Attribute | Example |
@@ -236,7 +253,6 @@ The other methods are optional. Laminar does not call them; they are for program
 
 - `readTelemetry()`, `queryJobStatus(jobId)` and `healthCheck()` report on a running connector.
 - `capabilityManifest()` is the permission set it is allowed to use. `ConnectorRegistry.register` rejects a connector whose capabilities exceed its manifest.
-- For subprocess isolation, implement `subprocess.ConnectorSubprocessWorker` and run it through `ConnectorProcessSupervisor`. This runs connector code in a separate, memory- and CPU-limited JVM, and credentials reach it only through the environment. See `PostgreSQLSubprocessWorker`.
 
 To test against real infrastructure, extend `ConnectorTestHarness` (in the test sources) and tag the test `@Tag("testcontainers")`.
 

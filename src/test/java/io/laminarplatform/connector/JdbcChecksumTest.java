@@ -25,6 +25,7 @@ import io.laminarplatform.connector.spi.Target;
 import io.laminarplatform.connector.spi.TargetRegistry;
 import io.laminarplatform.connector.spi.WorkUnit;
 import io.laminarplatform.connector.spi.WorkUnitType;
+import io.laminarplatform.connector.subprocess.IsolatedConnector;
 
 /** Source and destination are two databases on one server. */
 @Tag("testcontainers")
@@ -41,10 +42,10 @@ class JdbcChecksumTest {
     @Test
     void postgresqlNoticesAChangeInAnyColumn() throws SQLException {
         String server = "jdbc:postgresql://" + POSTGRES.getHost() + ":" + POSTGRES.getMappedPort(5432) + "/";
-        LaminarConnector connector = new PostgreSQLConnector(targets("POSTGRESQL", POSTGRES.getHost(),
-                POSTGRES.getMappedPort(5432), "prefer"), ref -> new PostgreSQLCredentials("postgres", "pw"), new ConnectorRegistry());
+        TargetRegistry targets = targets("POSTGRESQL", POSTGRES.getHost(), POSTGRES.getMappedPort(5432), "prefer");
+        CredentialResolver<PostgreSQLCredentials> login = ref -> new PostgreSQLCredentials("postgres", "pw");
 
-        checkEveryColumn(connector, server, "postgres", "postgres",
+        checkEveryColumn(new PostgreSQLConnector(targets, login, new ConnectorRegistry()), isolated(PostgreSQLConnector.class, targets, login), server, "postgres", "postgres",
                 "id INT PRIMARY KEY, \"Mixed Case\" TEXT, r REAL, d FLOAT8, n NUMERIC(20,6), ts TIMESTAMPTZ, day DATE, raw BYTEA,"
                         + " doc JSONB, tags TEXT[], u UUID, ok BOOLEAN, t TIME, tz TIMETZ",
                 "1, 'é😀', 1.2345678, 0.1, 12345678901234.000001, '2026-01-02 03:04:05.678901+05:30', '2026-01-02', '\\x00ff80',"
@@ -57,10 +58,10 @@ class JdbcChecksumTest {
     @Test
     void mysqlNoticesAChangeInAnyColumn() throws SQLException {
         String server = "jdbc:mysql://" + MYSQL.getHost() + ":" + MYSQL.getFirstMappedPort() + "/";
-        LaminarConnector connector = new MySQLConnector(targets("MYSQL", MYSQL.getHost(),
-                MYSQL.getFirstMappedPort(), "PREFERRED"), ref -> new MySQLCredentials("root", "pw"), new ConnectorRegistry());
+        TargetRegistry targets = targets("MYSQL", MYSQL.getHost(), MYSQL.getFirstMappedPort(), "PREFERRED");
+        CredentialResolver<MySQLCredentials> login = ref -> new MySQLCredentials("root", "pw");
 
-        checkEveryColumn(connector, server, "test", "root",
+        checkEveryColumn(new MySQLConnector(targets, login, new ConnectorRegistry()), isolated(MySQLConnector.class, targets, login), server, "test", "root",
                 "id INT PRIMARY KEY, note VARCHAR(50), f FLOAT, d DOUBLE, n DECIMAL(20,6), big BIGINT UNSIGNED, small TINYINT(1),"
                         + " bits BIT(8), dt DATETIME(6), ts TIMESTAMP(6), t TIME(6), y YEAR, raw VARBINARY(10), img BLOB, doc JSON, e ENUM('a','b')",
                 "1, 'é😀', 1.2345678, 0.1, 12345678901234.000001, 18446744073709551615, 2, b'10000001',"
@@ -72,7 +73,7 @@ class JdbcChecksumTest {
     }
 
     /** Copies one row, expects no difference, then changes one column at a time and expects one. */
-    private static void checkEveryColumn(LaminarConnector connector, String server, String database, String user,
+    private static void checkEveryColumn(LaminarConnector connector, LaminarConnector isolated, String server, String database, String user,
             String columns, String values, List<String> changes) throws SQLException {
         try (Connection admin = DriverManager.getConnection(server + database, user, "pw"); Statement sql = admin.createStatement()) {
             sql.execute("CREATE DATABASE src");
@@ -96,7 +97,18 @@ class JdbcChecksumTest {
                 assertThat(result.isValidationMismatch()).isTrue();
                 assertThat(result.getDestCount()).isEqualTo(result.getSourceCount());
             }
+
+            // In a process of its own it finds the same difference and makes the same copy.
+            assertThat(run(isolated, WorkUnitType.VALIDATE).getItemsDiffering()).isEqualTo(1);
+            dst.execute("DELETE FROM items");
+            assertThat(run(isolated, WorkUnitType.COPY).getFailureReason()).isNull();
+            assertThat(run(connector, WorkUnitType.VALIDATE).getItemsDiffering()).isZero();
         }
+    }
+
+    private static LaminarConnector isolated(Class<?> type, TargetRegistry targets, CredentialResolver<?> login) {
+        return new IsolatedConnector(new IsolatedConnector.Code(type.getName(), null), targets, login,
+                new IsolatedConnector.Limits("128m", List.of()));
     }
 
     private static WorkUnitResult run(LaminarConnector connector, WorkUnitType type) {

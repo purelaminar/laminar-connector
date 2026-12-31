@@ -5,9 +5,11 @@ import java.util.List;
 import io.laminarplatform.connector.spi.MigrationMode;
 import lombok.Builder;
 import lombok.Value;
+import lombok.extern.jackson.Jacksonized;
 
 @Value
 @Builder
+@Jacksonized
 public class CapabilitySet {
     /** The modes this connector can run. Laminar uses the first when a migration names none. */
     @Builder.Default

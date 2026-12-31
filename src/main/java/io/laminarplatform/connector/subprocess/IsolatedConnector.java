@@ -1,0 +1,252 @@
+package io.laminarplatform.connector.subprocess;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.ParameterizedType;
+import java.lang.reflect.Type;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
+
+import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.Validate;
+
+import com.fasterxml.jackson.databind.JsonNode;
+
+import io.laminarplatform.connector.CapabilityManifest;
+import io.laminarplatform.connector.CapabilitySet;
+import io.laminarplatform.connector.ConnectorRegistry;
+import io.laminarplatform.connector.CredentialResolver;
+import io.laminarplatform.connector.DispatchParams;
+import io.laminarplatform.connector.LaminarConnector;
+import io.laminarplatform.connector.RateController;
+import io.laminarplatform.connector.WorkUnitResult;
+import io.laminarplatform.connector.spi.Target;
+import io.laminarplatform.connector.spi.TargetRegistry;
+import io.laminarplatform.connector.spi.WorkUnit;
+import io.laminarplatform.connector.spi.WorkUnitOutcome;
+import io.laminarplatform.connector.subprocess.Messages.Controller;
+import io.laminarplatform.connector.subprocess.Messages.Event;
+import io.laminarplatform.connector.subprocess.Messages.Params;
+import io.laminarplatform.connector.subprocess.Messages.Start;
+
+/**
+ * Runs another connector in a process of its own, a new one for each work unit. A connector that crashes or
+ * runs out of memory then fails only its work unit, and its process is given only that unit's targets and
+ * logins, none of this process's environment, and a memory limit.
+ *
+ * <p>Alone this does not contain hostile code: the process has the same user as this one, so it can read the
+ * same files. For that, set Limits.wrapper to a command that takes those rights away.
+ */
+public final class IsolatedConnector implements LaminarConnector {
+
+    /**
+     * maxHeap is a java -Xmx value, for each process. wrapper is put in front of the java command, for example
+     * bwrap or sudo -u with their options; it must pass on stdin and stdout.
+     */
+    public record Limits(String maxHeap, List<String> wrapper) {
+    }
+
+    /** The class, and the jar it is in, or null if it is on this process's class path. The jar is asked for at every start. */
+    public record Code(String className, Supplier<Path> jar) {
+    }
+
+    private static final Set<Class<?>> SUPPLIED = Set.of(TargetRegistry.class, CredentialResolver.class, ConnectorRegistry.class);
+    private static final Set<String> KEPT_ENVIRONMENT = Set.of("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TZ", "LD_LIBRARY_PATH");
+    /** Trust stores and TLS versions, which must be the same on both sides. */
+    private static final List<String> KEPT_PROPERTIES = List.of("javax.net.", "jdk.tls.");
+    private static final int DESCRIBE_TIMEOUT_SECONDS = 60;
+    private static final int EXIT_TIMEOUT_SECONDS = 5;
+    private static final int OUT_OF_MEMORY = 3; // what -XX:+ExitOnOutOfMemoryError exits with
+    private static final String BOOT_LAUNCHER = "org.springframework.boot.loader.launch.PropertiesLauncher";
+
+    private final Code code;
+    private final TargetRegistry targets;
+    private final CredentialResolver<?> credentialResolver;
+    private final Limits limits;
+    private final CapabilitySet capabilities;
+    private final CapabilityManifest manifest;
+
+    /**
+     * Starts the connector once to ask what it can do. Throws IllegalArgumentException if it does not load.
+     * credentialResolver must give what the connector's own constructor takes, in a form Jackson can write and read.
+     */
+    public IsolatedConnector(Code code, TargetRegistry targets, CredentialResolver<?> credentialResolver, Limits limits) {
+        this.code = code;
+        this.targets = targets;
+        this.credentialResolver = credentialResolver;
+        this.limits = limits;
+        Event described;
+        try {
+            described = run(start(List.of(), Map.of(), null, null), null);
+        } catch (IOException e) {
+            throw new IllegalArgumentException(code.className() + " did not start in its own process: " + e.getMessage(), e);
+        }
+        Validate.isTrue(described.error() == null, "%s does not load: %s", code.className(), described.error());
+        Validate.isTrue(described.capabilities() != null, "%s declares no capabilities", code.className());
+        this.capabilities = described.capabilities();
+        this.manifest = described.manifest();
+    }
+
+    /** The constructor used in the connector's process: the longest that takes only what can be supplied there. */
+    public static Optional<Constructor<?>> constructorOf(Class<?> connector) {
+        return Stream.of(connector.getConstructors())
+                .filter(c -> SUPPLIED.containsAll(Arrays.asList(c.getParameterTypes())))
+                .max(Comparator.comparingInt(Constructor::getParameterCount));
+    }
+
+    /** The login class a constructor parameter of type CredentialResolver asks for. */
+    static Type loginType(Type resolver) {
+        return resolver instanceof ParameterizedType type ? type.getActualTypeArguments()[0] : Map.class;
+    }
+
+    /** The connector's own class. */
+    public String className() {
+        return code.className();
+    }
+
+    @Override
+    public CapabilitySet declareCapabilities() {
+        return capabilities;
+    }
+
+    @Override
+    public CapabilityManifest capabilityManifest() {
+        return manifest;
+    }
+
+    @Override
+    public WorkUnitResult execute(WorkUnit unit, DispatchParams params) {
+        try {
+            List<Target> used = Stream.of(unit.getSourceConnectionRef(), unit.getDestConnectionRef()).filter(Objects::nonNull)
+                    .distinct().map(targets::find).flatMap(Optional::stream).toList();
+            Map<String, JsonNode> logins = new HashMap<>();
+            for (Target target : used) {
+                if (StringUtils.isNotBlank(target.getCredentialRef())) {
+                    logins.put(target.getCredentialRef(),
+                            Messages.JSON.valueToTree(credentialResolver.resolve(target.getCredentialRef())));
+                }
+            }
+            DispatchParams dispatch = params == null ? DispatchParams.builder().concurrency(1).build() : params;
+            RateController controller = dispatch.getRateController();
+            Event last = run(start(used, logins, unit, new Params(dispatch.getConcurrency(), dispatch.getIssueRateOpsPerSec(),
+                    dispatch.getLeaseTimeout(), dispatch.getResumeAfter(), controller == null ? null
+                            : new Controller(controller.concurrency(), controller.maxConcurrency()))), dispatch);
+            if (last.result() != null) {
+                return last.result();
+            }
+            return failed(StringUtils.defaultIfBlank(last.error(), "The connector returned no result"));
+        } catch (IOException | RuntimeException e) {
+            return failed(e.getMessage());
+        }
+    }
+
+    private static WorkUnitResult failed(String reason) {
+        return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED).failureReason(reason).build();
+    }
+
+    private Start start(List<Target> used, Map<String, JsonNode> logins, WorkUnit unit, Params params) {
+        Map<String, String> properties = System.getProperties().stringPropertyNames().stream()
+                .filter(name -> KEPT_PROPERTIES.stream().anyMatch(name::startsWith))
+                .collect(Collectors.toMap(name -> name, System::getProperty));
+        String jar = code.jar() == null ? null : code.jar().get().toAbsolutePath().toString();
+        return new Start(code.className(), jar, properties, used, logins, unit, params);
+    }
+
+    /** Returns the process's last event. params is null when only asking what the connector can do. */
+    private Event run(Start start, DispatchParams params) throws IOException {
+        ProcessBuilder builder = new ProcessBuilder(command()).redirectError(ProcessBuilder.Redirect.INHERIT);
+        builder.environment().keySet().retainAll(KEPT_ENVIRONMENT);
+        Process process = builder.start();
+        if (params == null) { // a constructor that hangs must not stop this server from starting
+            CompletableFuture.delayedExecutor(DESCRIBE_TIMEOUT_SECONDS, TimeUnit.SECONDS).execute(process::destroyForcibly);
+        }
+        try (OutputStream toProcess = process.getOutputStream();
+                BufferedReader events = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+            try {
+                send(toProcess, start);
+            } catch (IOException e) {
+                throw new IOException(ended(process), e); // it is gone, so its exit code says more
+            }
+            RateController controller = params == null ? null : params.getRateController();
+            int concurrency = controller == null ? 0 : start.params().controller().concurrency();
+            for (String line = events.readLine(); line != null; line = events.readLine()) {
+                Event event = Messages.JSON.readValue(line, Event.class);
+                if (event.result() != null || event.capabilities() != null || event.error() != null) {
+                    return event;
+                }
+                report(event, params);
+                if (controller != null && controller.concurrency() != concurrency) {
+                    concurrency = controller.concurrency();
+                    send(toProcess, concurrency);
+                }
+            }
+            throw new IOException(ended(process));
+        } finally {
+            process.destroyForcibly();
+        }
+    }
+
+    private static void report(Event event, DispatchParams params) {
+        if (event.sample() != null && params.getRateController() != null) {
+            params.getRateController().onOp(event.sample());
+        } else if (event.described() != null && params.getRateController() != null) {
+            params.getRateController().onSourceDescribed(event.described().itemCount(), event.described().sizeBytes());
+        } else if (event.cursor() != null && params.getCursorListener() != null) {
+            params.getCursorListener().advanced(event.cursor().cursor(), event.cursor().itemsCovered());
+        }
+    }
+
+    private static void send(OutputStream out, Object message) throws IOException {
+        out.write((Messages.JSON.writeValueAsString(message) + "\n").getBytes(StandardCharsets.UTF_8));
+        out.flush();
+    }
+
+    private static String ended(Process process) {
+        try {
+            if (!process.waitFor(EXIT_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                return "The connector's process stopped answering";
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return "Interrupted";
+        }
+        return process.exitValue() == OUT_OF_MEMORY ? "The connector ran out of memory"
+                : "The connector's process ended early, with exit code " + process.exitValue();
+    }
+
+    private List<String> command() {
+        List<String> command = new ArrayList<>(limits.wrapper());
+        command.addAll(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-Xmx" + limits.maxHeap(), "-XX:+ExitOnOutOfMemoryError",
+                "-XX:+DisplayVMOutputToStderr", // stdout carries the messages
+                "-Dlogback.configurationFile=laminar-connector-process-logback.xml",
+                "-cp", Stream.of(System.getProperty("java.class.path").split(File.pathSeparator))
+                        .map(entry -> new File(entry).getAbsolutePath()).collect(Collectors.joining(File.pathSeparator))));
+        String main = ConnectorProcess.class.getName();
+        if (ClassLoader.getSystemResource(BOOT_LAUNCHER.replace('.', '/') + ".class") != null) {
+            // Under java -jar the class path is one Spring Boot jar; only its launcher can read the jars inside.
+            command.addAll(List.of("-Dloader.main=" + main, BOOT_LAUNCHER));
+        } else {
+            command.add(main);
+        }
+        return command;
+    }
+}

@@ -1,7 +1,6 @@
 package io.laminarplatform.connector.postgresql;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.Mockito.mock;
 
 import java.util.Map;
 
@@ -20,9 +19,7 @@ import io.laminarplatform.connector.ConnectorRegistry;
 import io.laminarplatform.connector.ConnectorTestHarness;
 import io.laminarplatform.connector.TestcontainerConnector;
 import io.laminarplatform.connector.WorkUnitResult;
-import io.laminarplatform.connector.subprocess.ConnectorProcessSupervisor;
 import io.laminarplatform.connector.spi.WorkUnitOutcome;
-import io.laminarplatform.connector.spi.FeatureFlags;
 import io.laminarplatform.connector.spi.WorkUnit;
 import io.laminarplatform.connector.spi.WorkUnitStatus;
 import io.laminarplatform.connector.spi.WorkUnitType;
@@ -51,7 +48,7 @@ class PostgreSQLConnectorHarnessTest extends ConnectorTestHarness {
         connector = new PostgreSQLConnector(targetRegistry, credentialResolver,
                 new AwsClientProvider(AnonymousCredentialsProvider.create(), AnonymousCredentialsProvider.create(),
                 "test-staging-bucket", "us-east-1"),
-                new ConnectorRegistry(), mock(FeatureFlags.class), mock(ConnectorProcessSupervisor.class));
+                new ConnectorRegistry());
 
         Target target = targetRegistry.register(Target.builder()
                 .targetId("postgresql-harness-target")
