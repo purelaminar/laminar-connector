@@ -312,7 +312,8 @@ public final class IsolatedConnector implements LaminarConnector {
                     Stream.concat(classPath.stream(), Stream.ofNullable(jar).map(Path::of)).toList()));
         }
         command.addAll(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                "-Xmx" + limits.maxHeap(), "-XX:+ExitOnOutOfMemoryError",
+                // The serial collector copies and compares at least as fast as Java's default here, in less memory.
+                "-Xmx" + limits.maxHeap(), "-XX:+UseSerialGC", "-XX:+ExitOnOutOfMemoryError",
                 "-XX:+DisplayVMOutputToStderr", // stdout carries the messages
                 "-Dlogback.configurationFile=laminar-connector-process-logback.xml",
                 "-cp", classPath.stream().map(Path::toString).collect(Collectors.joining(File.pathSeparator))));
