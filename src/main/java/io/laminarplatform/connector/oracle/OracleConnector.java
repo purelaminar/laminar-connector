@@ -1,6 +1,5 @@
 package io.laminarplatform.connector.oracle;
 
-import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -104,7 +103,9 @@ public class OracleConnector extends JdbcConnector {
         props.setProperty("user", credentials.getUsername());
         props.setProperty("password", credentials.getPassword());
         props.setProperty("oracle.net.ssl_server_dn_match", "true"); // tcps also checks the server's name
-        return () -> DriverManager.getConnection(url, props);
+        props.setProperty("oracle.net.CONNECT_TIMEOUT", String.valueOf(CONNECT_TIMEOUT_SECONDS * 1_000));
+        props.setProperty("oracle.net.keepAlive", "true"); // notices a server that is gone
+        return () -> connect(url, props, "oracle.jdbc.ReadTimeout", LOGIN_TIMEOUT_SECONDS * 1_000L);
     }
 
     @Override

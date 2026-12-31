@@ -6,6 +6,7 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 
@@ -84,6 +85,9 @@ class JdbcChecksumTest {
             src.execute("CREATE TABLE items (" + columns + ")");
             dst.execute("CREATE TABLE items (" + columns + ")");
             src.execute("INSERT INTO items VALUES (" + values + ")");
+            try (Connection opened = ((JdbcConnector) connector).connectionTo("src").open()) {
+                assertThat(opened.getNetworkTimeout()).as("a long query may take as long as it needs").isZero();
+            }
             assertThat(run(connector, WorkUnitType.COPY).getFailureReason()).isNull();
             assertThat(run(connector, WorkUnitType.VALIDATE).getItemsDiffering()).as("after a copy").isZero();
 
@@ -108,7 +112,7 @@ class JdbcChecksumTest {
 
     private static LaminarConnector isolated(Class<?> type, TargetRegistry targets, CredentialResolver<?> login) {
         return new IsolatedConnector(new IsolatedConnector.Code(type.getName(), null), targets, login,
-                new IsolatedConnector.Limits("128m", false, List.of()));
+                new IsolatedConnector.Limits("128m", false, Duration.ofHours(1), Duration.ofHours(1), List.of()));
     }
 
     private static WorkUnitResult run(LaminarConnector connector, WorkUnitType type) {

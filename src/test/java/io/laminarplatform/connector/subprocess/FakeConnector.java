@@ -65,6 +65,18 @@ public class FakeConnector implements LaminarConnector {
                 }
                 yield said("still here");
             }
+            case "hang" -> hang();
+            case "hang after a batch" -> {
+                params.getRateController().onOp(new RateController.OpSample(1, 1.5, false));
+                yield hang();
+            }
+            case "slow" -> {
+                for (int i = 0; i < 8; i++) {
+                    params.getRateController().onOp(new RateController.OpSample(1, 1.5, false));
+                    hang(500);
+                }
+                yield said("finished");
+            }
             case "copy" -> copy(params);
             case "login" -> said(targets.require("src").getConnectionConfig().get("host") + " "
                     + logins.resolve("src-login").get("password"));
@@ -90,6 +102,19 @@ public class FakeConnector implements LaminarConnector {
             case "tls" -> said(attempt(() -> SSLContext.getDefault().getProtocol()));
             default -> throw new IllegalArgumentException(unit.getTableName());
         };
+    }
+
+    private static WorkUnitResult hang() {
+        hang(60_000);
+        return said("still here");
+    }
+
+    private static void hang(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     private static String attempt(Callable<String> action) {

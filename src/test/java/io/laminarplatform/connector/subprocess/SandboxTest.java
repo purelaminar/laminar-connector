@@ -80,7 +80,7 @@ class SandboxTest {
             IsolatedConnector connector;
             try {
                 connector = new IsolatedConnector(new Code(FakeConnector.class.getName(), null), new TargetRegistry(),
-                        ref -> Map.of(), new Limits("64m", Boolean.parseBoolean(args[0]), List.of()));
+                        ref -> Map.of(), new Limits("64m", Boolean.parseBoolean(args[0]), Duration.ofHours(1), Duration.ofHours(1), List.of()));
             } catch (IllegalArgumentException e) {
                 System.out.println(e.getMessage());
                 return;

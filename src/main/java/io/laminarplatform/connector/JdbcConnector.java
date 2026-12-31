@@ -1,6 +1,7 @@
 package io.laminarplatform.connector;
 
 import java.sql.Connection;
+import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
@@ -11,6 +12,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.Properties;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -26,6 +28,8 @@ import lombok.extern.slf4j.Slf4j;
 public abstract class JdbcConnector implements LaminarConnector {
 
     private static final int HEALTH_TIMEOUT_SECONDS = 10;
+    protected static final int CONNECT_TIMEOUT_SECONDS = 10;
+    protected static final int LOGIN_TIMEOUT_SECONDS = 20;
     private static final Set<Integer> BINARY_TYPES = Set.of(Types.BINARY, Types.VARBINARY, Types.LONGVARBINARY, Types.BLOB);
 
     private final String connectorType;
@@ -43,6 +47,17 @@ public abstract class JdbcConnector implements LaminarConnector {
     /** How far this replica is behind its primary, in milliseconds; empty if it isn't one. */
     protected Optional<Double> replicationLagMs(Statement statement) throws SQLException {
         return Optional.empty();
+    }
+
+    /**
+     * loginTimeout is the driver's own property for the longest wait for an answer, in its own unit. It is lifted
+     * once connected, because a count or a checksum may take hours to answer.
+     */
+    protected static Connection connect(String url, Properties props, String loginTimeout, long value) throws SQLException {
+        props.setProperty(loginTimeout, String.valueOf(value));
+        Connection connection = DriverManager.getConnection(url, props);
+        connection.setNetworkTimeout(Runnable::run, 0);
+        return connection;
     }
 
     @PostConstruct

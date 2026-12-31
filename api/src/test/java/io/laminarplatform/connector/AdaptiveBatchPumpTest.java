@@ -11,6 +11,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.IntStream;
@@ -22,7 +23,7 @@ import io.laminarplatform.connector.spi.WorkUnitOutcome;
 class AdaptiveBatchPumpTest {
 
     /** Concurrency drops from 8 to 2 after the first 20 writes. */
-    private static final class SteppingController implements RateController {
+    private static class SteppingController implements RateController {
         private final AtomicInteger ops = new AtomicInteger();
 
         @Override
@@ -79,6 +80,25 @@ class AdaptiveBatchPumpTest {
         assertThat(result.getItemsWritten()).isEqualTo(1000);
         assertThat(result.getOpsThrottled()).isPositive();
         assertThat(inFlightAfterStep).isNotEmpty().allMatch(n -> n <= 2);
+    }
+
+    @Test
+    void stopsAtTheNextBatchWhenCancelled() {
+        AtomicInteger written = new AtomicInteger();
+        RateController controller = new SteppingController() {
+            @Override
+            public boolean cancelled() {
+                return written.get() >= 10;
+            }
+        };
+
+        AdaptiveBatchPump.Result result = AdaptiveBatchPump.run(IntStream.range(0, 1000).boxed().iterator(), 1, batch -> {
+            written.incrementAndGet();
+            return List.of();
+        }, controller, 3);
+
+        assertThat(result.getFailure()).isInstanceOf(CancellationException.class);
+        assertThat(written.get()).isBetween(10, 10 + controller.maxConcurrency());
     }
 
     @Test

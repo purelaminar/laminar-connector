@@ -65,6 +65,9 @@ class OracleConnectorTest {
                 + " LEVEL / 8, DATE '2026-01-02' + LEVEL / 24, TIMESTAMP '2026-01-02 03:04:05.678901',"
                 + " TIMESTAMP '2026-01-02 03:04:05.678901 +05:30' FROM DUAL CONNECT BY LEVEL <= 1000");
         run("src", "INSERT INTO ORDERS (ID) VALUES (1001)");
+        try (Connection c = open("src")) {
+            assertThat(c.getNetworkTimeout()).as("a long query may take as long as it needs").isZero();
+        }
         try (Connection c = open("src"); PreparedStatement update = c.prepareStatement(
                 "UPDATE ORDERS SET DOC = ?, RAWDOC = ? WHERE ID IN (7, 500)")) {
             update.setString(1, BIG_TEXT);

@@ -1,7 +1,6 @@
 package io.laminarplatform.connector.mysql;
 
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -178,7 +177,8 @@ public class MySQLConnector extends JdbcConnector {
             props.setProperty("enabledTLSProtocols", config.getEnabledTlsProtocols());
         }
         String url = "jdbc:mysql://" + config.getHost() + ":" + config.getPort() + "/" + config.getDatabase();
-        return DriverManager.getConnection(url, props);
+        props.setProperty("connectTimeout", String.valueOf(CONNECT_TIMEOUT_SECONDS * 1_000));
+        return connect(url, props, "socketTimeout", LOGIN_TIMEOUT_SECONDS * 1_000L);
     }
 
     MySQLConnectionConfig resolveConfig(String connectionRef) {

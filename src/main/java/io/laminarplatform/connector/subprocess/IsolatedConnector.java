@@ -11,6 +11,7 @@ import java.lang.reflect.Type;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -20,7 +21,9 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -60,12 +63,14 @@ import io.laminarplatform.connector.subprocess.Messages.Start;
 public final class IsolatedConnector implements LaminarConnector {
 
     /**
-     * maxHeap is a java -Xmx value, for each process. sandbox leaves the process no files but Java's, its own code
+     * maxHeap is a java -Xmx value, for each process. A process is killed when it has not finished or reported a
+     * batch within firstProgress, or nextProgress after a report. Only a copy can report, so firstProgress is all the
+     * time that a validation has. sandbox leaves the process no files but Java's, its own code
      * and an empty directory; where that cannot be done, nothing is run. wrapper is put in front of the whole
      * command, for example nice or systemd-run with their options; it must pass on stdin and stdout. One that
      * changes the user cannot be combined with sandbox, whose directory only this user can open.
      */
-    public record Limits(String maxHeap, boolean sandbox, List<String> wrapper) {
+    public record Limits(String maxHeap, boolean sandbox, Duration firstProgress, Duration nextProgress, List<String> wrapper) {
     }
 
     /** The class, and the jar it is in, or null if it is on this process's class path. The jar is asked for at every start. */
@@ -76,7 +81,13 @@ public final class IsolatedConnector implements LaminarConnector {
     private static final Set<String> KEPT_ENVIRONMENT = Set.of("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TZ", "LD_LIBRARY_PATH");
     /** Trust stores and TLS versions, which must be the same on both sides. Not this process's own key store. */
     private static final List<String> KEPT_PROPERTIES = List.of("javax.net.ssl.trustStore", "jdk.tls.");
-    private static final int DESCRIBE_TIMEOUT_SECONDS = 60;
+    /** For a constructor that hangs, which must not stop this server from starting. */
+    private static final Duration DESCRIBE_LIMIT = Duration.ofSeconds(60);
+    private static final ScheduledExecutorService WATCHDOG = Executors.newSingleThreadScheduledExecutor(task -> {
+        Thread thread = new Thread(task, "connector-watchdog");
+        thread.setDaemon(true);
+        return thread;
+    });
     private static final int EXIT_TIMEOUT_SECONDS = 5;
     private static final int OUT_OF_MEMORY = 3; // what -XX:+ExitOnOutOfMemoryError exits with
     private static final String BOOT_LAUNCHER = "org.springframework.boot.loader.launch.PropertiesLauncher";
@@ -178,9 +189,9 @@ public final class IsolatedConnector implements LaminarConnector {
     /** Returns the process's last event. params is null when only asking what the connector can do. */
     private Event run(Start start, DispatchParams params) throws IOException {
         Process process = launch(start.jar());
-        if (params == null) { // a constructor that hangs must not stop this server from starting
-            CompletableFuture.delayedExecutor(DESCRIBE_TIMEOUT_SECONDS, TimeUnit.SECONDS).execute(process::destroyForcibly);
-        }
+        RateController controller = params == null ? null : params.getRateController();
+        Watch watch = new Watch(process, controller, params == null ? DESCRIBE_LIMIT : limits.firstProgress());
+        ScheduledFuture<?> watching = WATCHDOG.scheduleWithFixedDelay(watch::check, 1, 1, TimeUnit.SECONDS);
         try (OutputStream toProcess = process.getOutputStream();
                 BufferedReader events = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
             try {
@@ -188,12 +199,14 @@ public final class IsolatedConnector implements LaminarConnector {
             } catch (IOException e) {
                 throw new IOException(ended(process), e); // it is gone, so its exit code says more
             }
-            RateController controller = params == null ? null : params.getRateController();
             int concurrency = controller == null ? 0 : start.params().controller().concurrency();
             for (String line = events.readLine(); line != null; line = events.readLine()) {
                 Event event = Messages.JSON.readValue(line, Event.class);
                 if (event.result() != null || event.capabilities() != null || event.error() != null) {
                     return event;
+                }
+                if (event.sample() != null || event.cursor() != null) {
+                    watch.progress(limits.nextProgress());
                 }
                 report(event, params);
                 if (controller != null && controller.concurrency() != concurrency) {
@@ -202,7 +215,43 @@ public final class IsolatedConnector implements LaminarConnector {
                 }
             }
             throw new IOException(ended(process));
+        } catch (IOException e) { // killing the process also ends a read or a write that was waiting for it
+            throw watch.killed == null ? e : new IOException(watch.killed, e);
         } finally {
+            watching.cancel(false);
+            process.destroyForcibly();
+        }
+    }
+
+    /** Kills a process that is no longer wanted, or that has stopped getting anywhere. */
+    private static final class Watch {
+        private final Process process;
+        private final RateController controller;
+        private volatile Duration limit;
+        private volatile long since = System.nanoTime();
+        /** Why it was killed, or null. */
+        private volatile String killed;
+
+        Watch(Process process, RateController controller, Duration limit) {
+            this.process = process;
+            this.controller = controller;
+            this.limit = limit;
+        }
+
+        void progress(Duration next) {
+            since = System.nanoTime();
+            limit = next;
+        }
+
+        void check() {
+            Duration allowed = limit; // before since, so that a report in between cannot pair a new limit with an old time
+            if (controller != null && controller.cancelled()) {
+                killed = "Cancelled";
+            } else if (System.nanoTime() - since > allowed.toNanos()) {
+                killed = "The connector reported nothing for " + allowed + " and was stopped";
+            } else {
+                return;
+            }
             process.destroyForcibly();
         }
     }

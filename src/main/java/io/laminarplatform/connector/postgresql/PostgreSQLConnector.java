@@ -1,7 +1,6 @@
 package io.laminarplatform.connector.postgresql;
 
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -164,8 +163,10 @@ public class PostgreSQLConnector extends JdbcConnector {
         props.setProperty("user", credentials.getUsername());
         props.setProperty("password", credentials.getPassword());
         props.setProperty("sslmode", config.getSslMode());
-        return DriverManager.getConnection(
-                "jdbc:postgresql://" + config.getHost() + ":" + config.getPort() + "/" + config.getDatabase(), props);
+        props.setProperty("connectTimeout", String.valueOf(CONNECT_TIMEOUT_SECONDS));
+        props.setProperty("tcpKeepAlive", "true"); // notices a server that is gone
+        return connect("jdbc:postgresql://" + config.getHost() + ":" + config.getPort() + "/" + config.getDatabase(),
+                props, "socketTimeout", LOGIN_TIMEOUT_SECONDS);
     }
 
     PostgreSQLConnectionConfig resolveConfig(String connectionRef) {

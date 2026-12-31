@@ -5,6 +5,7 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadLocalRandom;
@@ -306,7 +307,13 @@ public final class AdaptiveBatchPump<T> {
 
     private void acquire() throws InterruptedException {
         synchronized (gate) {
-            while (inFlight >= controller.concurrency()) {
+            while (true) {
+                if (controller.cancelled()) {
+                    throw new CancellationException("Cancelled");
+                }
+                if (inFlight < controller.concurrency()) {
+                    break;
+                }
                 // Timed wait: the limit can rise without any write finishing.
                 gate.wait(10);
             }

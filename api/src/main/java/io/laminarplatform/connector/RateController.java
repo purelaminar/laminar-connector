@@ -22,6 +22,11 @@ public interface RateController {
     default void onSourceDescribed(long itemCount, long sizeBytes) {
     }
 
+    /** True once nobody wants the work unit's result; the connector should stop at the next batch. */
+    default boolean cancelled() {
+        return false;
+    }
+
     /** True while a probe has concurrency above or below the model-based level. */
     default boolean probing() {
         return false;

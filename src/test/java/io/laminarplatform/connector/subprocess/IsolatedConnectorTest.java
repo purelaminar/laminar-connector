@@ -10,9 +10,11 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -38,7 +40,7 @@ import io.laminarplatform.connector.subprocess.IsolatedConnector.Limits;
 
 class IsolatedConnectorTest {
 
-    private static final Limits LIMITS = new Limits("64m", false, List.of());
+    private static final Limits LIMITS = new Limits("64m", false, Duration.ofHours(1), Duration.ofHours(1), List.of());
     private static final TargetRegistry TARGETS = new TargetRegistry();
     private static final List<String> RESOLVED = new ArrayList<>();
 
@@ -156,11 +158,57 @@ class IsolatedConnectorTest {
     }
 
     @Test
+    @Timeout(40) // each hang is a minute long
+    void aProcessThatStopsGettingAnywhereIsKilled() {
+        IsolatedConnector impatient = isolate(FakeConnector.class,
+                new Limits("64m", false, Duration.ofSeconds(8), Duration.ofSeconds(2), List.of()));
+        DispatchParams params = DispatchParams.builder().concurrency(1).rateController(RateController.fixed(1)).build();
+
+        assertThat(impatient.execute(unit("hang"), params).getFailureReason()).contains("nothing for PT8S");
+        assertThat(impatient.execute(unit("hang after a batch"), params).getFailureReason()).contains("nothing for PT2S");
+        // four seconds in all, but never two without a batch
+        assertThat(impatient.execute(unit("slow"), params).getExportArn()).isEqualTo("finished");
+    }
+
+    @Test
+    @Timeout(20)
+    void cancellingKillsTheProcess() {
+        AtomicBoolean cancelled = new AtomicBoolean();
+        RateController controller = new RateController() {
+            @Override
+            public int concurrency() {
+                return 1;
+            }
+
+            @Override
+            public int maxConcurrency() {
+                return 1;
+            }
+
+            @Override
+            public void onOp(OpSample sample) {
+                cancelled.set(true);
+            }
+
+            @Override
+            public boolean cancelled() {
+                return cancelled.get();
+            }
+        };
+
+        WorkUnitResult result = connector.execute(unit("hang after a batch"),
+                DispatchParams.builder().concurrency(1).rateController(controller).build());
+
+        assertThat(result.getOutcome()).isEqualTo(WorkUnitOutcome.FAILED);
+        assertThat(result.getFailureReason()).isEqualTo("Cancelled");
+    }
+
+    @Test
     void theWrapperRunsInFrontOfJava() {
-        IsolatedConnector wrapped = isolate(FakeConnector.class, new Limits("64m", false, List.of("/usr/bin/env", "WRAPPED=yes")));
+        IsolatedConnector wrapped = isolate(FakeConnector.class, new Limits("64m", false, Duration.ofHours(1), Duration.ofHours(1), List.of("/usr/bin/env", "WRAPPED=yes")));
 
         assertThat(wrapped.execute(unit("environment"), null).getExportArn()).contains("WRAPPED");
-        assertThatThrownBy(() -> isolate(FakeConnector.class, new Limits("64m", false, List.of("/no/such/command"))))
+        assertThatThrownBy(() -> isolate(FakeConnector.class, new Limits("64m", false, Duration.ofHours(1), Duration.ofHours(1), List.of("/no/such/command"))))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
