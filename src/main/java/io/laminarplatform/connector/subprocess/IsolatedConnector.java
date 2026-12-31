@@ -9,6 +9,7 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -52,16 +53,19 @@ import io.laminarplatform.connector.subprocess.Messages.Start;
  * runs out of memory then fails only its work unit, and its process is given only that unit's targets and
  * logins, none of this process's environment, and a memory limit.
  *
- * <p>Alone this does not contain hostile code: the process has the same user as this one, so it can read the
- * same files. For that, set Limits.wrapper to a command that takes those rights away.
+ * <p>Without Limits.sandbox this does not contain hostile code: the process has the same user as this one, so it
+ * can read the same files, and this process's environment. With it, hostile code can still use the network and the
+ * logins it was given, and can kill this process.
  */
 public final class IsolatedConnector implements LaminarConnector {
 
     /**
-     * maxHeap is a java -Xmx value, for each process. wrapper is put in front of the java command, for example
-     * bwrap or sudo -u with their options; it must pass on stdin and stdout.
+     * maxHeap is a java -Xmx value, for each process. sandbox leaves the process no files but Java's, its own code
+     * and an empty directory; where that cannot be done, nothing is run. wrapper is put in front of the whole
+     * command, for example nice or systemd-run with their options; it must pass on stdin and stdout. One that
+     * changes the user cannot be combined with sandbox, whose directory only this user can open.
      */
-    public record Limits(String maxHeap, List<String> wrapper) {
+    public record Limits(String maxHeap, boolean sandbox, List<String> wrapper) {
     }
 
     /** The class, and the jar it is in, or null if it is on this process's class path. The jar is asked for at every start. */
@@ -70,8 +74,8 @@ public final class IsolatedConnector implements LaminarConnector {
 
     private static final Set<Class<?>> SUPPLIED = Set.of(TargetRegistry.class, CredentialResolver.class, ConnectorRegistry.class);
     private static final Set<String> KEPT_ENVIRONMENT = Set.of("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TZ", "LD_LIBRARY_PATH");
-    /** Trust stores and TLS versions, which must be the same on both sides. */
-    private static final List<String> KEPT_PROPERTIES = List.of("javax.net.", "jdk.tls.");
+    /** Trust stores and TLS versions, which must be the same on both sides. Not this process's own key store. */
+    private static final List<String> KEPT_PROPERTIES = List.of("javax.net.ssl.trustStore", "jdk.tls.");
     private static final int DESCRIBE_TIMEOUT_SECONDS = 60;
     private static final int EXIT_TIMEOUT_SECONDS = 5;
     private static final int OUT_OF_MEMORY = 3; // what -XX:+ExitOnOutOfMemoryError exits with
@@ -97,7 +101,8 @@ public final class IsolatedConnector implements LaminarConnector {
         try {
             described = run(start(List.of(), Map.of(), null, null), null);
         } catch (IOException e) {
-            throw new IllegalArgumentException(code.className() + " did not start in its own process: " + e.getMessage(), e);
+            throw new IllegalArgumentException(code.className() + " did not start in its own process: " + e.getMessage()
+                    + (limits.sandbox() ? ". If nothing else explains it: " + Sandbox.NEEDS : ""), e);
         }
         Validate.isTrue(described.error() == null, "%s does not load: %s", code.className(), described.error());
         Validate.isTrue(described.capabilities() != null, "%s declares no capabilities", code.className());
@@ -172,9 +177,7 @@ public final class IsolatedConnector implements LaminarConnector {
 
     /** Returns the process's last event. params is null when only asking what the connector can do. */
     private Event run(Start start, DispatchParams params) throws IOException {
-        ProcessBuilder builder = new ProcessBuilder(command()).redirectError(ProcessBuilder.Redirect.INHERIT);
-        builder.environment().keySet().retainAll(KEPT_ENVIRONMENT);
-        Process process = builder.start();
+        Process process = launch(start.jar());
         if (params == null) { // a constructor that hangs must not stop this server from starting
             CompletableFuture.delayedExecutor(DESCRIBE_TIMEOUT_SECONDS, TimeUnit.SECONDS).execute(process::destroyForcibly);
         }
@@ -201,6 +204,24 @@ public final class IsolatedConnector implements LaminarConnector {
             throw new IOException(ended(process));
         } finally {
             process.destroyForcibly();
+        }
+    }
+
+    private Process launch(String jar) throws IOException {
+        ProcessBuilder builder = new ProcessBuilder().redirectError(ProcessBuilder.Redirect.INHERIT);
+        builder.environment().keySet().retainAll(KEPT_ENVIRONMENT);
+        if (!limits.sandbox()) {
+            return builder.command(command(null, jar)).start();
+        }
+        Path directory = Files.createTempDirectory("laminar-connector-").toRealPath();
+        builder.environment().put("TMPDIR", directory.toString());
+        try {
+            Process process = builder.command(command(directory, jar)).directory(directory.toFile()).start();
+            process.onExit().thenRun(() -> Sandbox.delete(directory));
+            return process;
+        } catch (IOException e) {
+            Sandbox.delete(directory);
+            throw e;
         }
     }
 
@@ -232,14 +253,23 @@ public final class IsolatedConnector implements LaminarConnector {
                 : "The connector's process ended early, with exit code " + process.exitValue();
     }
 
-    private List<String> command() {
+    /** directory is the only place the process may write, or null if it has no sandbox. */
+    private List<String> command(Path directory, String jar) {
+        List<Path> classPath = Stream.of(System.getProperty("java.class.path").split(File.pathSeparator))
+                .map(entry -> Path.of(entry).toAbsolutePath()).toList();
         List<String> command = new ArrayList<>(limits.wrapper());
+        if (directory != null) {
+            command.addAll(Sandbox.command(directory,
+                    Stream.concat(classPath.stream(), Stream.ofNullable(jar).map(Path::of)).toList()));
+        }
         command.addAll(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "-Xmx" + limits.maxHeap(), "-XX:+ExitOnOutOfMemoryError",
                 "-XX:+DisplayVMOutputToStderr", // stdout carries the messages
                 "-Dlogback.configurationFile=laminar-connector-process-logback.xml",
-                "-cp", Stream.of(System.getProperty("java.class.path").split(File.pathSeparator))
-                        .map(entry -> new File(entry).getAbsolutePath()).collect(Collectors.joining(File.pathSeparator))));
+                "-cp", classPath.stream().map(Path::toString).collect(Collectors.joining(File.pathSeparator))));
+        if (directory != null) {
+            command.addAll(List.of("-Djava.io.tmpdir=" + directory, "-XX:-UsePerfData")); // the latter writes in /tmp
+        }
         String main = ConnectorProcess.class.getName();
         if (ClassLoader.getSystemResource(BOOT_LAUNCHER.replace('.', '/') + ".class") != null) {
             // Under java -jar the class path is one Spring Boot jar; only its launcher can read the jars inside.

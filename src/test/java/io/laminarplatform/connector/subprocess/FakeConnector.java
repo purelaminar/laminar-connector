@@ -1,11 +1,17 @@
 package io.laminarplatform.connector.subprocess;
 
+import java.net.InetAddress;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
+import java.util.concurrent.Callable;
+
+import javax.net.ssl.SSLContext;
 
 import io.laminarplatform.connector.CapabilitySet;
 import io.laminarplatform.connector.CredentialResolver;
@@ -66,8 +72,32 @@ public class FakeConnector implements LaminarConnector {
             case "targets" -> said(targets.list().stream().map(t -> t.getTargetId()).sorted().toList().toString());
             case "environment" -> said(new TreeSet<>(System.getenv().keySet()).toString());
             case "trust store" -> said(System.getProperty("javax.net.ssl.trustStore"));
+            case "read" -> said(attempt(() -> new String(Files.readAllBytes(Path.of(unit.getAction())), StandardCharsets.ISO_8859_1)));
+            case "list" -> said(attempt(() -> Arrays.toString(Path.of(unit.getAction()).toFile().list())));
+            case "write" -> said(attempt(() -> Files.writeString(Path.of(unit.getAction()), "x").toString()));
+            case "delete" -> said(attempt(() -> {
+                Files.delete(Path.of(unit.getAction()));
+                return "deleted";
+            }));
+            case "run" -> said(attempt(() -> new ProcessBuilder(unit.getAction()).start().toString()));
+            case "leave" -> said(attempt(() -> {
+                Path directory = Files.createDirectory(Path.of(System.getProperty("java.io.tmpdir"), "left"));
+                Files.writeString(directory.resolve("file"), "x");
+                return Files.createSymbolicLink(directory.resolve("link"), Path.of(unit.getAction())).getFileName().toString();
+            }));
+            case "temp" -> said(attempt(() -> Files.writeString(Files.createTempFile("own", ""), "x").toString()));
+            case "lookup" -> said(attempt(() -> InetAddress.getByName(unit.getAction()).toString()));
+            case "tls" -> said(attempt(() -> SSLContext.getDefault().getProtocol()));
             default -> throw new IllegalArgumentException(unit.getTableName());
         };
+    }
+
+    private static String attempt(Callable<String> action) {
+        try {
+            return action.call();
+        } catch (Exception e) {
+            return "refused: " + e;
+        }
     }
 
     private static WorkUnitResult overflow(int depth) {

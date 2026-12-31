@@ -38,7 +38,7 @@ import io.laminarplatform.connector.subprocess.IsolatedConnector.Limits;
 
 class IsolatedConnectorTest {
 
-    private static final Limits LIMITS = new Limits("64m", List.of());
+    private static final Limits LIMITS = new Limits("64m", false, List.of());
     private static final TargetRegistry TARGETS = new TargetRegistry();
     private static final List<String> RESOLVED = new ArrayList<>();
 
@@ -157,10 +157,10 @@ class IsolatedConnectorTest {
 
     @Test
     void theWrapperRunsInFrontOfJava() {
-        IsolatedConnector wrapped = isolate(FakeConnector.class, new Limits("64m", List.of("/usr/bin/env", "WRAPPED=yes")));
+        IsolatedConnector wrapped = isolate(FakeConnector.class, new Limits("64m", false, List.of("/usr/bin/env", "WRAPPED=yes")));
 
         assertThat(wrapped.execute(unit("environment"), null).getExportArn()).contains("WRAPPED");
-        assertThatThrownBy(() -> isolate(FakeConnector.class, new Limits("64m", List.of("/no/such/command"))))
+        assertThatThrownBy(() -> isolate(FakeConnector.class, new Limits("64m", false, List.of("/no/such/command"))))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 

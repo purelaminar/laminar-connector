@@ -178,12 +178,14 @@ Implement `RateController` to supply your own control policy, or use `RateContro
 ```java
 LaminarConnector postgres = new IsolatedConnector(
         new IsolatedConnector.Code(PostgreSQLConnector.class.getName(), null), // or a class name and its jar
-        targets, credentials, new IsolatedConnector.Limits("512m", List.of()));
+        targets, credentials, new IsolatedConnector.Limits("512m", true, List.of()));
 ```
 
 - **What the process gets:** the work unit, its source and destination targets, their logins (over stdin, never the environment or the command line), and `PATH`-like variables. Not the rest of the environment, and no other target.
 - **Direct copies work as usual.** The rate controller stays in your process and steers the copy from there.
-- **It is not a sandbox by itself.** The process runs as the same user, so hostile code could read the files your process can. To contain it, put a command in front with the second argument of `Limits`, such as `bwrap` or `sudo -u` with their options.
+- **The sandbox**, the second argument of `Limits`, contains hostile code. Linux's Landlock then refuses the process every file but Java's, its own code, system libraries and certificates, and an empty directory; also your process's memory and environment. It needs Linux 6.2 or later and util-linux's `setpriv` with `--landlock-access` (Debian 13 and Alpine's `setpriv` package have it). Where it cannot work, nothing is run; pass `false` to do without, as on macOS.
+- **Hostile code can still** misuse the logins and data it was given, use the network, which includes a cloud's metadata service, and kill your process.
+- The third argument is a command to put in front, such as `nice`.
 - **Which connectors:** any whose public constructor takes only a `TargetRegistry`, a `CredentialResolver` and a `ConnectorRegistry`. That is PostgreSQL, MySQL, MongoDB, Oracle, Cassandra and Redis, for direct copy, and your own.
 - **Cost:** starting Java, up to a second or two for each work unit, and up to the heap limit plus Java's own overhead in memory for each one running.
 - `healthCheck()` and `readTelemetry()` report nothing, because no process is left running to ask.

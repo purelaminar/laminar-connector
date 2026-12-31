@@ -108,7 +108,7 @@ class JdbcChecksumTest {
 
     private static LaminarConnector isolated(Class<?> type, TargetRegistry targets, CredentialResolver<?> login) {
         return new IsolatedConnector(new IsolatedConnector.Code(type.getName(), null), targets, login,
-                new IsolatedConnector.Limits("128m", List.of()));
+                new IsolatedConnector.Limits("128m", false, List.of()));
     }
 
     private static WorkUnitResult run(LaminarConnector connector, WorkUnitType type) {
