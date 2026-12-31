@@ -19,7 +19,6 @@ import io.laminarplatform.connector.ConnectorRegistry;
 import io.laminarplatform.connector.CredentialResolver;
 import io.laminarplatform.connector.DispatchParams;
 import io.laminarplatform.connector.HealthStatus;
-import io.laminarplatform.connector.JobStatus;
 import io.laminarplatform.connector.ProbeShape;
 import io.laminarplatform.connector.WorkUnitResult;
 import io.laminarplatform.connector.spi.WorkUnitOutcome;
@@ -69,17 +68,6 @@ class PostgreSQLConnectorTest {
     void healthCheckWithNoBoundTargetYetIsHealthyPlaceholder() {
         HealthStatus status = connector.healthCheck();
         assertThat(status.isHealthy()).isTrue();
-    }
-
-    @Test
-    void queryJobStatusForCurrentJvmPidIsRunning() {
-        long currentPid = ProcessHandle.current().pid();
-        assertThat(connector.queryJobStatus(String.valueOf(currentPid))).isEqualTo(JobStatus.RUNNING);
-    }
-
-    @Test
-    void queryJobStatusForNonNumericJobIdIsUnknown() {
-        assertThat(connector.queryJobStatus("not-a-pid")).isEqualTo(JobStatus.UNKNOWN);
     }
 
     @Test

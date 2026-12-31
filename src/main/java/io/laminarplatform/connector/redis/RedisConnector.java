@@ -170,9 +170,7 @@ public class RedisConnector implements LaminarConnector {
      * again. It starts from the first key: a SCAN position means nothing once the server restarts.
      */
     private WorkUnitResult doCopy(WorkUnit unit, DispatchParams params) {
-        RateController controller = params.getRateController() != null
-                ? params.getRateController()
-                : RateController.fixed(params.getConcurrency());
+        RateController controller = params.controller();
         try (Session source = connect(unit.getSourceConnectionRef()); Session dest = connect(unit.getDestConnectionRef())) {
             controller.onSourceDescribed(source.connection().sync().dbsize(), 0);
             AdaptiveBatchPump.Result result = AdaptiveBatchPump.run(new KeyIterator(source, unit.getTableName()), BATCH_KEYS,

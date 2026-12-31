@@ -50,7 +50,7 @@ public class OracleConnector extends JdbcConnector {
 
     public OracleConnector(TargetRegistry targetRegistry, CredentialResolver<OracleCredentials> credentialResolver,
             ConnectorRegistry connectorRegistry) {
-        super(CONNECTOR_TYPE, DIALECT, connectorRegistry);
+        super(CONNECTOR_TYPE, DIALECT, connectorRegistry, null);
         this.targetRegistry = targetRegistry;
         this.credentialResolver = credentialResolver;
     }

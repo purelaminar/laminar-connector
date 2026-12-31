@@ -10,7 +10,6 @@ import io.laminarplatform.connector.spi.TargetRegistry;
 import io.laminarplatform.connector.spi.WorkUnit;
 import io.laminarplatform.connector.spi.WorkUnitStatus;
 import io.laminarplatform.connector.spi.WorkUnitType;
-import io.laminarplatform.connector.dynamodb.support.DynamoDBHelper;
 import software.amazon.awssdk.auth.credentials.AnonymousCredentialsProvider;
 
 class DynamoDBConnectorHarnessTest extends ConnectorTestHarness {
@@ -22,7 +21,6 @@ class DynamoDBConnectorHarnessTest extends ConnectorTestHarness {
         connector = new DynamoDBConnector(
                 new AwsClientProvider(AnonymousCredentialsProvider.create(), AnonymousCredentialsProvider.create(),
                 "test-staging-bucket", "us-east-1"),
-                new DynamoDBHelper(),
                 new ConnectorRegistry(), new TargetRegistry());
     }
 

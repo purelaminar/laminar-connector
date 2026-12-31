@@ -14,7 +14,7 @@ public class DispatchParams {
 
     Duration leaseTimeout;
 
-    /** Set for COPY work units; null means run at the fixed concurrency above. */
+    /** Null means run at the fixed concurrency above; see controller(). */
     RateController rateController;
 
     /** COPY only: a cursor an earlier copy of the table reported; the copy starts after it. Null copies every item. */
@@ -22,4 +22,9 @@ public class DispatchParams {
 
     /** COPY only: told as the copy's resume cursor advances. Null when nobody records it. */
     AdaptiveBatchPump.CursorListener cursorListener;
+
+    /** The rateController, or one that stays at concurrency. */
+    public RateController controller() {
+        return rateController != null ? rateController : RateController.fixed(concurrency);
+    }
 }

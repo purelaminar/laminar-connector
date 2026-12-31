@@ -1,6 +1,7 @@
 package io.laminarplatform.connector.aws;
 
 import java.net.URI;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -10,6 +11,7 @@ import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
+import io.laminarplatform.connector.spi.MigrationMode;
 import io.laminarplatform.connector.spi.Target;
 import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
@@ -93,6 +95,23 @@ public class AwsClientProvider {
 
     public S3Client getStagingS3Client() {
         return getSourceS3Client(getStagingRegion());
+    }
+
+    /**
+     * What a connector that can also copy directly offers: export and import need somewhere to put the export.
+     * Item copy is first, the default, because it needs nothing set up. aws may be null.
+     */
+    public static List<MigrationMode> migrationModes(AwsClientProvider aws) {
+        return aws == null || StringUtils.isBlank(aws.stagingBucket)
+                ? List.of(MigrationMode.ITEM_COPY)
+                : List.of(MigrationMode.ITEM_COPY, MigrationMode.EXPORT_IMPORT);
+    }
+
+    /** The account this service runs as, which must own the staging bucket. DynamoDB asks when a role of another account uses it. */
+    public String getStagingBucketOwner() {
+        try (StsClient sts = StsClient.builder().region(getStagingRegion()).credentialsProvider(sourceCredentials).build()) {
+            return sts.getCallerIdentity().account();
+        }
     }
 
     private static String requireSet(String value, String property) {

@@ -4,7 +4,6 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -16,19 +15,14 @@ import io.laminarplatform.connector.CapabilityManifest;
 import io.laminarplatform.connector.CapabilitySet;
 import io.laminarplatform.connector.ConnectorRegistry;
 import io.laminarplatform.connector.CredentialResolver;
-import io.laminarplatform.connector.DispatchParams;
 import io.laminarplatform.connector.JdbcConnector;
 import io.laminarplatform.connector.JdbcCopy;
 import io.laminarplatform.connector.ProbeShape;
 import io.laminarplatform.connector.RemediationAction;
 import io.laminarplatform.connector.ReversibilityTier;
-import io.laminarplatform.connector.SqlDump;
-import io.laminarplatform.connector.WorkUnitResult;
 import io.laminarplatform.connector.aws.AwsClientProvider;
-import io.laminarplatform.connector.spi.MigrationMode;
 import io.laminarplatform.connector.spi.Target;
 import io.laminarplatform.connector.spi.TargetRegistry;
-import io.laminarplatform.connector.spi.WorkUnit;
 import io.laminarplatform.connector.subprocess.ConnectorOp;
 import org.apache.commons.lang3.ObjectUtils;
 import org.apache.commons.lang3.StringUtils;
@@ -50,9 +44,6 @@ public class MySQLConnector extends JdbcConnector {
     private final TargetRegistry targetRegistry;
     private final CredentialResolver<MySQLCredentials> credentialResolver;
 
-    /** Null means no EXPORT and IMPORT. */
-    private final AwsClientProvider awsClientProvider;
-
     /** Item copy only. */
     public MySQLConnector(TargetRegistry targetRegistry, CredentialResolver<MySQLCredentials> credentialResolver,
             ConnectorRegistry connectorRegistry) {
@@ -62,10 +53,9 @@ public class MySQLConnector extends JdbcConnector {
     @Autowired
     public MySQLConnector(TargetRegistry targetRegistry, CredentialResolver<MySQLCredentials> credentialResolver,
             AwsClientProvider awsClientProvider, ConnectorRegistry connectorRegistry) {
-        super(CONNECTOR_TYPE, DIALECT, connectorRegistry);
+        super(CONNECTOR_TYPE, DIALECT, connectorRegistry, awsClientProvider);
         this.targetRegistry = targetRegistry;
         this.credentialResolver = credentialResolver;
-        this.awsClientProvider = awsClientProvider;
     }
 
     @Override
@@ -73,9 +63,7 @@ public class MySQLConnector extends JdbcConnector {
         return CapabilitySet.builder()
                 .supportsChecksum(true)
                 .supportsOutOfBandTelemetry(true)
-                .migrationModes(awsClientProvider == null
-                        ? List.of(MigrationMode.ITEM_COPY)
-                        : List.of(MigrationMode.EXPORT_IMPORT, MigrationMode.ITEM_COPY))
+                .migrationModes(migrationModes())
                 .supportedProbeShapes(List.of(ProbeShape.READ_PROBE))
                 .maxConcurrentOps(30)
                 .supportedRemediationActions(List.of(
@@ -90,42 +78,6 @@ public class MySQLConnector extends JdbcConnector {
     @Override
     public CapabilityManifest capabilityManifest() {
         return MANIFEST;
-    }
-
-    @Override
-    protected WorkUnitResult run(WorkUnit unit, DispatchParams params) throws SQLException {
-        if (awsClientProvider == null) {
-            return super.run(unit, params);
-        }
-        return switch (unit.getType()) {
-            case EXPORT -> {
-                MySQLConnectionConfig config = resolveConfig(unit.getSourceConnectionRef());
-                MySQLCredentials credentials = credentialResolver.resolve(config.getCredentialRef());
-                // "--" ends the options, so a table name can't be read as one
-                yield staging().export(unit, file -> tool("mysqldump", config, credentials,
-                        "-r", file.toString(), "--", config.getDatabase(), unit.getTableName()));
-            }
-            case IMPORT -> {
-                MySQLConnectionConfig config = resolveConfig(unit.getDestConnectionRef());
-                MySQLCredentials credentials = credentialResolver.resolve(config.getCredentialRef());
-                yield staging().load(unit, file -> tool("mysql", config, credentials, "--", config.getDatabase())
-                        .redirectInput(file.toFile()));
-            }
-            default -> super.run(unit, params);
-        };
-    }
-
-    private SqlDump staging() {
-        return new SqlDump(awsClientProvider.getStagingS3Client(), awsClientProvider.getStagingBucket(), "mysql");
-    }
-
-    private static ProcessBuilder tool(String name, MySQLConnectionConfig config, MySQLCredentials credentials, String... options) {
-        List<String> command = new ArrayList<>(List.of(name, "-h", config.getHost(), "-P", String.valueOf(config.getPort()),
-                "-u", credentials.getUsername()));
-        command.addAll(List.of(options));
-        ProcessBuilder builder = new ProcessBuilder(command);
-        builder.environment().put("MYSQL_PWD", credentials.getPassword());
-        return builder;
     }
 
     /** Empty on a primary, where SHOW SLAVE STATUS returns no rows, and while replication is stopped. */
@@ -170,6 +122,9 @@ public class MySQLConnector extends JdbcConnector {
         props.setProperty("useServerPrepStmts", "true");
         props.setProperty("tinyInt1isBit", "false");
         props.setProperty("yearIsDateType", "false");
+        // A TIMESTAMP is read and written in the session's time zone, which would otherwise be each server's own.
+        props.setProperty("connectionTimeZone", "UTC");
+        props.setProperty("sessionVariables", "time_zone='+00:00'");
         // Prepare each INSERT once per connection, not once per batch. The default limit is 256 characters.
         props.setProperty("cachePrepStmts", "true");
         props.setProperty("prepStmtCacheSqlLimit", "1048576");

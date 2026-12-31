@@ -213,9 +213,7 @@ public class CassandraConnector implements LaminarConnector {
      * again, because it may have been cut in the middle.
      */
     private WorkUnitResult doCopy(WorkUnit unit, DispatchParams params) {
-        RateController controller = params.getRateController() != null
-                ? params.getRateController()
-                : RateController.fixed(params.getConcurrency());
+        RateController controller = params.controller();
         try (CqlSession source = connect(unit.getSourceConnectionRef()); CqlSession dest = connect(unit.getDestConnectionRef())) {
             TableMetadata table = table(source, unit.getTableName());
             requireCopyable(table, table(dest, unit.getTableName()));

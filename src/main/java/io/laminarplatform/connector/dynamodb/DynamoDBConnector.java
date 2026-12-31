@@ -1,13 +1,15 @@
 package io.laminarplatform.connector.dynamodb;
 
-import java.time.Instant;
+import java.time.Duration;
 import java.util.Base64;
+import java.util.Comparator;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
@@ -27,8 +29,6 @@ import io.laminarplatform.connector.ProbeShape;
 import io.laminarplatform.connector.RateController;
 import io.laminarplatform.connector.WorkUnitResult;
 import io.laminarplatform.connector.aws.AwsClientProvider;
-import io.laminarplatform.connector.dynamodb.support.DynamoDBHelper;
-import io.laminarplatform.connector.dynamodb.support.ExportResponse;
 import io.laminarplatform.connector.spi.MigrationMode;
 import io.laminarplatform.connector.spi.TargetRegistry;
 import io.laminarplatform.connector.spi.WorkUnit;
@@ -36,6 +36,8 @@ import io.laminarplatform.connector.spi.WorkUnitOutcome;
 import io.laminarplatform.connector.subprocess.ConnectorOp;
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.ObjectUtils;
+import org.apache.commons.lang3.StringUtils;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import software.amazon.awssdk.awscore.exception.AwsServiceException;
@@ -46,25 +48,25 @@ import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.BatchWriteItemResponse;
 import software.amazon.awssdk.services.dynamodb.model.BillingMode;
 import software.amazon.awssdk.services.dynamodb.model.DescribeTableRequest;
+import software.amazon.awssdk.services.dynamodb.model.ExportDescription;
 import software.amazon.awssdk.services.dynamodb.model.ExportFormat;
-import software.amazon.awssdk.services.dynamodb.model.ExportTableToPointInTimeRequest;
-import software.amazon.awssdk.services.dynamodb.model.ExportTableToPointInTimeResponse;
+import software.amazon.awssdk.services.dynamodb.model.ExportStatus;
 import software.amazon.awssdk.services.dynamodb.model.ExportType;
-import software.amazon.awssdk.services.dynamodb.model.ImportTableRequest;
-import software.amazon.awssdk.services.dynamodb.model.ImportTableResponse;
+import software.amazon.awssdk.services.dynamodb.model.GlobalSecondaryIndex;
+import software.amazon.awssdk.services.dynamodb.model.ImportStatus;
+import software.amazon.awssdk.services.dynamodb.model.ImportTableDescription;
 import software.amazon.awssdk.services.dynamodb.model.InputCompressionType;
 import software.amazon.awssdk.services.dynamodb.model.InputFormat;
 import software.amazon.awssdk.services.dynamodb.model.KeySchemaElement;
 import software.amazon.awssdk.services.dynamodb.model.ProvisionedThroughput;
 import software.amazon.awssdk.services.dynamodb.model.PutRequest;
-import software.amazon.awssdk.services.dynamodb.model.S3BucketSource;
 import software.amazon.awssdk.services.dynamodb.model.ScanRequest;
 import software.amazon.awssdk.services.dynamodb.model.ScanResponse;
 import software.amazon.awssdk.services.dynamodb.model.Select;
-import software.amazon.awssdk.services.dynamodb.model.TableCreationParameters;
 import software.amazon.awssdk.services.dynamodb.model.TableDescription;
 import software.amazon.awssdk.services.dynamodb.model.UpdateTableRequest;
 import software.amazon.awssdk.services.dynamodb.model.WriteRequest;
+import software.amazon.awssdk.services.s3.model.S3Object;
 
 @Slf4j
 @Component
@@ -78,21 +80,19 @@ public class DynamoDBConnector implements LaminarConnector {
     private final AwsClientProvider awsClientProvider;
     private final ConnectorRegistry connectorRegistry;
     private final TargetRegistry targetRegistry;
-    /** Null means no EXPORT and IMPORT. */
-    private final DynamoDBHelper dynamoDBHelper;
-
-    /** Item copy only. */
-    public DynamoDBConnector(AwsClientProvider awsClientProvider, ConnectorRegistry connectorRegistry, TargetRegistry targetRegistry) {
-        this(awsClientProvider, null, connectorRegistry, targetRegistry);
-    }
+    private final Duration pollEvery;
 
     @Autowired
-    public DynamoDBConnector(AwsClientProvider awsClientProvider, DynamoDBHelper dynamoDBHelper,
-            ConnectorRegistry connectorRegistry, TargetRegistry targetRegistry) {
+    public DynamoDBConnector(AwsClientProvider awsClientProvider, ConnectorRegistry connectorRegistry, TargetRegistry targetRegistry) {
+        this(awsClientProvider, connectorRegistry, targetRegistry, Duration.ofSeconds(15));
+    }
+
+    DynamoDBConnector(AwsClientProvider awsClientProvider, ConnectorRegistry connectorRegistry, TargetRegistry targetRegistry,
+            Duration pollEvery) {
         this.awsClientProvider = awsClientProvider;
-        this.dynamoDBHelper = dynamoDBHelper;
         this.connectorRegistry = connectorRegistry;
         this.targetRegistry = targetRegistry;
+        this.pollEvery = pollEvery;
     }
 
     // A connection ref names a target (region + roleArn in its connectionConfig) or, in a
@@ -131,9 +131,7 @@ public class DynamoDBConnector implements LaminarConnector {
     public CapabilitySet declareCapabilities() {
         return CapabilitySet.builder()
                 .supportsChecksum(true)
-                .migrationModes(dynamoDBHelper == null
-                        ? List.of(MigrationMode.ITEM_COPY)
-                        : List.of(MigrationMode.EXPORT_IMPORT, MigrationMode.ITEM_COPY))
+                .migrationModes(AwsClientProvider.migrationModes(awsClientProvider))
                 .supportedProbeShapes(List.of(ProbeShape.READ_PROBE, ProbeShape.WRITE_PROBE))
                 .maxConcurrentOps(100)
                 .build();
@@ -154,59 +152,120 @@ public class DynamoDBConnector implements LaminarConnector {
                 .build();
     }
 
-    private WorkUnitResult doExport(WorkUnit unit) {
+    private boolean exports() {
+        return declareCapabilities().getMigrationModes().contains(MigrationMode.EXPORT_IMPORT);
+    }
+
+    /**
+     * AWS writes the export itself, using none of the table's read capacity. The table needs point-in-time recovery,
+     * and the source target's role needs to be able to write to the staging bucket.
+     */
+    private WorkUnitResult doExport(WorkUnit unit, DispatchParams params) {
         DynamoDbClient client = sourceClient(unit);
-        String tableArn = client.describeTable(
-                DescribeTableRequest.builder().tableName(unit.getTableName()).build()).table().tableArn();
-
-        ExportTableToPointInTimeResponse response = client.exportTableToPointInTime(
-                ExportTableToPointInTimeRequest.builder()
-                        .tableArn(tableArn)
-                        .exportTime(Instant.now())
-                        .s3Bucket(awsClientProvider.getStagingBucket())
-                        .s3Prefix(s3Prefix(unit))
-                        .exportType(ExportType.FULL_EXPORT)
-                        .exportFormat(ExportFormat.DYNAMODB_JSON)
-                        .build());
-        ExportResponse captured = dynamoDBHelper.captureExportResponse(response.exportDescription());
-        return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS).exportArn(captured.getExportArn())
-                .jobId(Optional.ofNullable(captured.getExportArn())).build();
+        String tableArn = describeTable(client, unit).tableArn();
+        ExportDescription export = client.exportTableToPointInTime(b -> b.tableArn(tableArn)
+                .s3Bucket(awsClientProvider.getStagingBucket()).s3BucketOwner(bucketOwner(unit.getSourceConnectionRef()))
+                .s3Prefix(s3Prefix(unit)).exportType(ExportType.FULL_EXPORT).exportFormat(ExportFormat.DYNAMODB_JSON))
+                .exportDescription();
+        String arn = export.exportArn();
+        while (export.exportStatus() == ExportStatus.IN_PROGRESS) {
+            pause(params.controller(), "export " + arn);
+            export = client.describeExport(b -> b.exportArn(arn)).exportDescription();
+        }
+        if (export.exportStatus() != ExportStatus.COMPLETED) {
+            return failed("Export " + export.exportStatusAsString() + ": " + export.failureCode() + " " + export.failureMessage());
+        }
+        return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS).exportArn(arn).jobId(Optional.of(arn))
+                .bytesTransferred(ObjectUtils.defaultIfNull(export.billedSizeBytes(), 0L)).build();
     }
 
-    private WorkUnitResult doImport(WorkUnit unit) {
-        DynamoDbClient sourceClient = sourceClient(unit);
-        DynamoDbClient destClient = destClient(unit);
-        TableDescription sourceTable = sourceClient.describeTable(
-                DescribeTableRequest.builder().tableName(unit.getTableName()).build()).table();
-
-        ImportTableResponse response = destClient.importTable(ImportTableRequest.builder()
-                .s3BucketSource(S3BucketSource.builder()
-                        .s3Bucket(awsClientProvider.getStagingBucket())
-                        .s3KeyPrefix(s3Prefix(unit))
-                        .build())
-                .inputFormat(InputFormat.DYNAMODB_JSON)
-                .inputCompressionType(InputCompressionType.GZIP)
-                .tableCreationParameters(TableCreationParameters.builder()
-                        .tableName(unit.getTableName())
-                        .attributeDefinitions(sourceTable.attributeDefinitions())
-                        .keySchema(sourceTable.keySchema())
-                        .billingMode(BillingMode.PAY_PER_REQUEST)
-                        .build())
-                .build());
-        dynamoDBHelper.captureImportResponse(response.importTableDescription());
-        return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS).build();
+    /** AWS creates the destination table as part of the import, with the source's key and global indexes, on demand. */
+    private WorkUnitResult doImport(WorkUnit unit, DispatchParams params) {
+        TableDescription source = describeTable(sourceClient(unit), unit);
+        if (source.hasLocalSecondaryIndexes()) {
+            // They can only be made with their table, and an import cannot make them.
+            return failed("Table " + unit.getTableName() + " has local secondary indexes, which an import cannot create."
+                    + " Create the destination table and use ITEM_COPY");
+        }
+        List<GlobalSecondaryIndex> indexes = source.globalSecondaryIndexes().stream().map(index -> GlobalSecondaryIndex.builder()
+                .indexName(index.indexName()).keySchema(index.keySchema()).projection(index.projection()).build()).toList();
+        DynamoDbClient client = destClient(unit);
+        String data = exportedData(unit);
+        ImportTableDescription started = client.importTable(b -> b
+                .s3BucketSource(s -> s.s3Bucket(awsClientProvider.getStagingBucket())
+                        .s3BucketOwner(bucketOwner(unit.getDestConnectionRef())).s3KeyPrefix(data))
+                .inputFormat(InputFormat.DYNAMODB_JSON).inputCompressionType(InputCompressionType.GZIP)
+                .tableCreationParameters(table -> table.tableName(unit.getTableName())
+                        .attributeDefinitions(source.attributeDefinitions()).keySchema(source.keySchema())
+                        .globalSecondaryIndexes(indexes.isEmpty() ? null : indexes)
+                        .billingMode(BillingMode.PAY_PER_REQUEST))).importTableDescription();
+        String arn = started.importArn();
+        ImportTableDescription current = started;
+        while (current.importStatus() == ImportStatus.IN_PROGRESS || current.importStatus() == ImportStatus.CANCELLING) {
+            pause(params.controller(), "import " + arn);
+            current = client.describeImport(b -> b.importArn(arn)).importTableDescription();
+        }
+        if (current.importStatus() != ImportStatus.COMPLETED) {
+            return failed("Import " + current.importStatusAsString() + ": " + current.failureCode() + " " + current.failureMessage());
+        }
+        // AWS calls an import completed even when it skipped items.
+        if (ObjectUtils.defaultIfNull(current.errorCount(), 0L) > 0) {
+            return failed(current.errorCount() + " items were not imported; the reasons are in the CloudWatch log group "
+                    + current.cloudWatchLogGroupArn());
+        }
+        return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS).jobId(Optional.of(arn)).build();
     }
 
+    private static WorkUnitResult failed(String reason) {
+        return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED).failureReason(reason).build();
+    }
+
+    private void pause(RateController controller, String job) {
+        if (controller.cancelled()) {
+            throw new CancellationException("Cancelled. AWS still finishes the " + job);
+        }
+        try {
+            Thread.sleep(pollEvery.toMillis());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while waiting for the " + job, e);
+        }
+    }
+
+    private static TableDescription describeTable(DynamoDbClient client, WorkUnit unit) {
+        return client.describeTable(b -> b.tableName(unit.getTableName())).table();
+    }
+
+    /** Null, which means the caller's own account, unless a tenant's role is used. */
+    private String bucketOwner(String ref) {
+        return role(ref) == null ? null : awsClientProvider.getStagingBucketOwner();
+    }
+
+    /** Begins with the tenant, so a bucket policy can keep each tenant's role to its own exports. */
     private String s3Prefix(WorkUnit unit) {
-        return unit.getOperationId() + "/" + unit.getTableName();
+        AwsClientProvider.TenantRole role = role(unit.getSourceConnectionRef());
+        return "dynamodb/" + (role == null || StringUtils.isBlank(role.externalId()) ? "" : role.externalId() + "/")
+                + unit.getOperationId() + "/" + unit.getTableName();
+    }
+
+    /** Where AWS put the data files: importing the whole export would also read its manifests as items. */
+    private String exportedData(WorkUnit unit) {
+        String exports = s3Prefix(unit) + "/AWSDynamoDB/";
+        String summary = "/manifest-summary.json"; // written once the export is complete
+        return awsClientProvider.getStagingS3Client()
+                .listObjectsV2Paginator(b -> b.bucket(awsClientProvider.getStagingBucket()).prefix(exports))
+                .contents().stream().map(S3Object::key).filter(key -> key.endsWith(summary))
+                .max(Comparator.naturalOrder()) // an export's name begins with its time
+                .map(key -> StringUtils.removeEnd(key, summary) + "/data/")
+                .orElseThrow(() -> new IllegalStateException("No finished export under " + exports));
     }
 
     @Override
     public WorkUnitResult execute(WorkUnit unit, DispatchParams params) {
         try {
             return switch (unit.getType()) {
-                case EXPORT -> dynamoDBHelper == null ? WorkUnitResult.unsupported(CONNECTOR_TYPE, unit) : doExport(unit);
-                case IMPORT -> dynamoDBHelper == null ? WorkUnitResult.unsupported(CONNECTOR_TYPE, unit) : doImport(unit);
+                case EXPORT -> exports() ? doExport(unit, params) : WorkUnitResult.unsupported(CONNECTOR_TYPE, unit);
+                case IMPORT -> exports() ? doImport(unit, params) : WorkUnitResult.unsupported(CONNECTOR_TYPE, unit);
                 case VALIDATE -> doValidate(unit);
                 case RIGHTSIZE -> doRightsize(unit);
                 case COPY -> doCopy(unit, params);
@@ -226,9 +285,7 @@ public class DynamoDBConnector implements LaminarConnector {
      * passed back to Scan as ExclusiveStartKey (what LastEvaluatedKey holds at a page boundary).
      */
     private WorkUnitResult doCopy(WorkUnit unit, DispatchParams params) {
-        RateController controller = params.getRateController() != null
-                ? params.getRateController()
-                : RateController.fixed(params.getConcurrency());
+        RateController controller = params.controller();
         DynamoDbClient source = sourceClient(unit);
         DynamoDbClient dest = awsClientProvider.getDestinationDynamoDbClientWithoutRetries(
                 region(unit.getDestConnectionRef()), role(unit.getDestConnectionRef()), controller.maxConcurrency());

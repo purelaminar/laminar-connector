@@ -1,7 +1,10 @@
 package io.laminarplatform.connector;
 
+import java.io.DataInputStream;
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
 import java.sql.Blob;
 import java.sql.Clob;
 import java.sql.Connection;
@@ -19,6 +22,7 @@ import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.function.Function;
 
 import io.laminarplatform.connector.AdaptiveBatchPump;
 import io.laminarplatform.connector.RateController;
@@ -101,8 +105,6 @@ public final class JdbcCopy {
             String table, RateController controller, String resumeAfter,
             AdaptiveBatchPump.CursorListener cursorListener) throws SQLException {
         String quoted = quote(dialect, table);
-        ConcurrentLinkedQueue<Connection> pool = new ConcurrentLinkedQueue<>();
-        List<Connection> opened = Collections.synchronizedList(new ArrayList<>());
         try (Connection src = source.open()) {
             describe(src, dialect, table, controller);
             String key = singleColumnPrimaryKey(src, dialect, table);
@@ -124,29 +126,53 @@ public final class JdbcCopy {
                     int[] types = new int[columns];
                     int keyIndex = -1;
                     for (int i = 1; i <= columns; i++) {
-                        names.add(quote(dialect, meta.getColumnName(i)));
+                        names.add(meta.getColumnName(i));
                         types[i - 1] = meta.getColumnType(i);
                         if (meta.getColumnName(i).equalsIgnoreCase(key)) {
                             keyIndex = i - 1;
                         }
                     }
                     int k = keyIndex;
-                    String into = "INTO " + quoted + " (" + String.join(", ", names) + ") VALUES ";
-                    String rowPlaceholders = "(" + String.join(", ", Collections.nCopies(columns, "?")) + ")";
-                    AdaptiveBatchPump.BatchWriter<Object[]> writer;
-                    if (dialect.oneRowInserts()) {
-                        String sql = "INSERT " + into + rowPlaceholders;
-                        writer = batch -> insertEach(borrow(pool, opened, dest), pool, dialect, sql, types, batch);
-                    } else {
-                        String suffix = String.format(dialect.skipDuplicates(), names.get(0));
-                        writer = batch -> insert(borrow(pool, opened, dest), pool, "INSERT " + into, rowPlaceholders, suffix, batch);
-                    }
-                    return AdaptiveBatchPump.run(new RowIterator(rows, meta), BATCH_ROWS, writer, controller, MAX_ATTEMPTS_PER_BATCH,
+                    return write(dialect, dest, quoted, names, types, new RowIterator(rows, meta), controller,
                             k < 0 ? null : row -> encodeKey(row[k]), cursorListener);
                 }
             } finally {
                 src.rollback();
             }
+        }
+    }
+
+    /** Writes the rows of an export (see JdbcConnector) to the same table on the destination, which must exist. */
+    static AdaptiveBatchPump.Result load(Dialect dialect, DataInputStream export, ConnectionFactory dest, String table,
+            RateController controller) throws SQLException, IOException {
+        List<String> names = new ArrayList<>();
+        boolean[] binary = new boolean[export.readInt()];
+        for (int i = 0; i < binary.length; i++) {
+            names.add(export.readUTF());
+            binary[i] = export.readBoolean();
+        }
+        return write(dialect, dest, quote(dialect, table), names, new int[binary.length], new ExportIterator(export, binary),
+                controller, null, null);
+    }
+
+    private static AdaptiveBatchPump.Result write(Dialect dialect, ConnectionFactory dest, String quotedTable,
+            List<String> columns, int[] types, Iterator<Object[]> rows, RateController controller,
+            Function<Object[], String> keyOf, AdaptiveBatchPump.CursorListener cursorListener) {
+        List<String> names = columns.stream().map(column -> quoteName(dialect, column)).toList();
+        String into = "INTO " + quotedTable + " (" + String.join(", ", names) + ") VALUES ";
+        String rowPlaceholders = "(" + String.join(", ", Collections.nCopies(names.size(), "?")) + ")";
+        ConcurrentLinkedQueue<Connection> pool = new ConcurrentLinkedQueue<>();
+        List<Connection> opened = Collections.synchronizedList(new ArrayList<>());
+        AdaptiveBatchPump.BatchWriter<Object[]> writer;
+        if (dialect.oneRowInserts()) {
+            String sql = "INSERT " + into + rowPlaceholders;
+            writer = batch -> insertEach(borrow(pool, opened, dest), pool, dialect, sql, types, batch);
+        } else {
+            String suffix = String.format(dialect.skipDuplicates(), names.get(0));
+            writer = batch -> insert(borrow(pool, opened, dest), pool, "INSERT " + into, rowPlaceholders, suffix, batch);
+        }
+        try {
+            return AdaptiveBatchPump.run(rows, BATCH_ROWS, writer, controller, MAX_ATTEMPTS_PER_BATCH, keyOf, cursorListener);
         } finally {
             synchronized (opened) {
                 for (Connection c : opened) {
@@ -298,6 +324,47 @@ public final class JdbcCopy {
             } else {
                 insert.setObject(i + 1, row[i]);
             }
+        }
+    }
+
+    private static final class ExportIterator implements Iterator<Object[]> {
+        private final DataInputStream export;
+        private final boolean[] binary;
+        private Boolean ready;
+
+        ExportIterator(DataInputStream export, boolean[] binary) {
+            this.export = export;
+            this.binary = binary;
+        }
+
+        @Override
+        public boolean hasNext() {
+            if (ready == null) {
+                try {
+                    ready = export.readBoolean();
+                } catch (IOException e) {
+                    throw new IllegalStateException("Reading the export failed: " + e, e);
+                }
+            }
+            return ready;
+        }
+
+        @Override
+        public Object[] next() {
+            if (!hasNext()) {
+                throw new NoSuchElementException();
+            }
+            Object[] row = new Object[binary.length];
+            try {
+                for (int i = 0; i < row.length; i++) {
+                    byte[] value = Staging.readValue(export);
+                    row[i] = value == null || binary[i] ? value : new String(value, StandardCharsets.UTF_8);
+                }
+            } catch (IOException e) {
+                throw new IllegalStateException("Reading the export failed: " + e, e);
+            }
+            ready = null;
+            return row;
         }
     }
 

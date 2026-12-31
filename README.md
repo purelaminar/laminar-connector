@@ -24,11 +24,17 @@ Amazon DynamoDB, Amazon S3, Amazon EBS, PostgreSQL, MySQL, Oracle, MongoDB, Cass
 - **Oracle:** table names are matched exactly, so usually upper case.
 - **Cassandra:** counter tables and static columns are refused.
 - **Redis:** the table name is a key prefix, or `*` for every key. Redis Cluster is refused.
-- **DynamoDB:** an export returns as soon as AWS accepts it. Check `queryJobStatus` before importing.
 
 An operation a connector doesn't support returns `WorkUnitOutcome.FAILED` with a `failureReason`. It never throws.
 
-Exports are staged in an S3 bucket you configure, under `<engine>/<operationId>/<table>`, and imports read them back from there. Protect that bucket: `psql` and `mysql` run shell commands they find in a dump, so whoever can write a dump, including the source server, can run commands on the machine that imports it. Import only from servers and buckets you trust, or build the connector without a staging provider (`new PostgreSQLConnector(targets, credentials, registry)`), which leaves direct copy only.
+### Export and import
+
+Exports go through an S3 bucket you configure with `laminar.aws.staging-bucket` and `laminar.aws.staging-region`. Without one, the connectors that can also copy directly offer only that.
+
+- **PostgreSQL, MySQL, MongoDB:** `<engine>/<operationId>/<table>.gz` holds the table's values, written and read through the driver. It never contains commands, so importing one cannot run anything. It appears only once the export is complete, up to 160 GB compressed. Definitions such as indexes are not included.
+- **DynamoDB:** AWS's own export and import; each work unit ends when AWS has finished. The source needs point-in-time recovery, and the destination table must not exist: the import creates it, with the same key and global indexes. A table with local indexes is refused. The targets' roles need access to `dynamodb/<tenant id>/*` in the bucket. Tested against a mocked AWS only.
+- Importing PostgreSQL, MySQL or MongoDB data twice skips rows whose key is already there.
+- Nothing deletes the files. They hold your data, so give the bucket a lifecycle rule, and let only this service and those roles write to it.
 
 ## Validation
 
@@ -43,7 +49,6 @@ A `VALIDATE` work unit compares row or item counts, which is quick but misses a 
 ## Requirements
 
 - JDK 17+
-- For export/import, the engine's own dump tools on `PATH` (e.g. `pg_dump`/`psql`, `mysqldump`/`mysql`, `mongodump`/`mongorestore`)
 - An S3 staging bucket for export/import
 - Docker, only to run the integration tests
 

@@ -1,19 +1,21 @@
 package io.laminarplatform.connector.mongodb;
 
+import java.io.DataInputStream;
 import java.io.IOException;
 import java.net.URLEncoder;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
+import java.sql.SQLException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.Set;
-import java.util.stream.Stream;
+import java.util.concurrent.CancellationException;
 
 import com.mongodb.MongoBulkWriteException;
 import com.mongodb.MongoException;
@@ -34,12 +36,12 @@ import io.laminarplatform.connector.ContentDigest;
 import io.laminarplatform.connector.CredentialResolver;
 import io.laminarplatform.connector.DispatchParams;
 import io.laminarplatform.connector.HealthStatus;
-import io.laminarplatform.connector.JobStatus;
 import io.laminarplatform.connector.LaminarConnector;
 import io.laminarplatform.connector.ProbeShape;
 import io.laminarplatform.connector.RateController;
 import io.laminarplatform.connector.RemediationAction;
 import io.laminarplatform.connector.ReversibilityTier;
+import io.laminarplatform.connector.Staging;
 import io.laminarplatform.connector.TelemetrySample;
 import io.laminarplatform.connector.WorkUnitResult;
 import io.laminarplatform.connector.aws.AwsClientProvider;
@@ -62,17 +64,12 @@ import org.bson.json.JsonMode;
 import org.bson.json.JsonWriterSettings;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
-import software.amazon.awssdk.core.sync.RequestBody;
-import software.amazon.awssdk.services.s3.S3Client;
-import software.amazon.awssdk.services.s3.model.GetObjectRequest;
-import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 
 @Slf4j
 @Component
 public class MongoDBConnector implements LaminarConnector {
 
     public static final String CONNECTOR_TYPE = "MONGODB";
-    private static final String S3_KEY_PREFIX = "mongodb/";
     private static final String REPLICA_SET_STEP_DOWN_ACTION = "REPLICA_SET_STEP_DOWN";
     // Small batches: a rate-limited MongoDB API rejects a whole insert, so a smaller batch wastes
     // less work per rejection and gives the controller finer steps (the same 25 as DynamoDB).
@@ -85,7 +82,7 @@ public class MongoDBConnector implements LaminarConnector {
 
     private final TargetRegistry targetRegistry;
     private final CredentialResolver<MongoDBCredentials> credentialResolver;
-    /** Null means no EXPORT and IMPORT. */
+    /** Holds exports on their way to the destination. Null means item copy only. */
     private final AwsClientProvider awsClientProvider;
     private final ConnectorRegistry connectorRegistry;
 
@@ -106,6 +103,10 @@ public class MongoDBConnector implements LaminarConnector {
         this.connectorRegistry = connectorRegistry;
     }
 
+    private boolean exports() {
+        return declareCapabilities().getMigrationModes().contains(MigrationMode.EXPORT_IMPORT);
+    }
+
     @PostConstruct
     void register() {
         connectorRegistry.register(CONNECTOR_TYPE, this);
@@ -116,9 +117,7 @@ public class MongoDBConnector implements LaminarConnector {
         return CapabilitySet.builder()
                 .supportsChecksum(true)
                 .supportsOutOfBandTelemetry(true)
-                .migrationModes(awsClientProvider == null
-                        ? List.of(MigrationMode.ITEM_COPY)
-                        : List.of(MigrationMode.EXPORT_IMPORT, MigrationMode.ITEM_COPY))
+                .migrationModes(AwsClientProvider.migrationModes(awsClientProvider))
                 .supportedProbeShapes(List.of(ProbeShape.READ_PROBE))
                 .maxConcurrentOps(20)
                 .supportedRemediationActions(List.of(
@@ -170,12 +169,6 @@ public class MongoDBConnector implements LaminarConnector {
                 .orElse(null);
     }
 
-    /** A job id is the process id of mongodump or mongorestore. */
-    @Override
-    public JobStatus queryJobStatus(String jobId) {
-        return JobStatus.ofProcess(jobId);
-    }
-
     @Override
     public HealthStatus healthCheck() {
         MongoDBConnectionConfig config = lastUsedConfig;
@@ -191,126 +184,74 @@ public class MongoDBConnector implements LaminarConnector {
         }
     }
 
-    private WorkUnitResult doExport(WorkUnit unit) {
-        MongoDBConnectionConfig config = resolveConfig(unit.getSourceConnectionRef());
-        MongoDBCredentials credentials = credentialResolver.resolve(config.getCredentialRef());
-
-        try {
-            Path dumpDir = Files.createTempDirectory("laminar-mongodump-");
-            ProcessBuilder builder = new ProcessBuilder("mongodump",
-                    "--host", config.getHost(), "--port", String.valueOf(config.getPort()),
-                    "--username", credentials.getUsername(), "--password", credentials.getPassword(),
-                    "--db", config.getDatabase(), "--collection", unit.getTableName(),
-                    "--out", dumpDir.toString());
-            Process process = builder.start();
-            long pid = process.pid();
-            int exitCode = process.waitFor();
-            if (exitCode != 0) {
-                deleteRecursively(dumpDir);
-                return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
-                        .failureReason("mongodump exited with code " + exitCode)
-                        .jobId(Optional.of(String.valueOf(pid))).build();
-            }
-
-            S3Client s3 = awsClientProvider.getStagingS3Client();
-            uploadDirectory(s3, dumpDir, unit);
-            deleteRecursively(dumpDir);
-
-            return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS)
-                    .exportArn("s3://" + awsClientProvider.getStagingBucket() + "/" + s3Prefix(unit))
-                    .jobId(Optional.of(String.valueOf(pid))).build();
-        } catch (IOException | InterruptedException e) {
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
-            throw new IllegalStateException("mongodump failed for collection " + unit.getTableName(), e);
-        }
-    }
-
-    private WorkUnitResult doImport(WorkUnit unit) {
-        MongoDBConnectionConfig config = resolveConfig(unit.getDestConnectionRef());
-        MongoDBCredentials credentials = credentialResolver.resolve(config.getCredentialRef());
-
-        try {
-            Path restoreDir = Files.createTempDirectory("laminar-mongorestore-");
-            S3Client s3 = awsClientProvider.getStagingS3Client();
-            downloadDirectory(s3, restoreDir, unit);
-
-            ProcessBuilder builder = new ProcessBuilder("mongorestore",
-                    "--host", config.getHost(), "--port", String.valueOf(config.getPort()),
-                    "--username", credentials.getUsername(), "--password", credentials.getPassword(),
-                    "--db", config.getDatabase(), "--collection", unit.getTableName(),
-                    restoreDir.resolve(config.getDatabase()).resolve(unit.getTableName() + ".bson").toString());
-            Process process = builder.start();
-            long pid = process.pid();
-            int exitCode = process.waitFor();
-            deleteRecursively(restoreDir);
-
-            if (exitCode != 0) {
-                return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
-                        .failureReason("mongorestore exited with code " + exitCode)
-                        .jobId(Optional.of(String.valueOf(pid))).build();
-            }
-            return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS)
-                    .jobId(Optional.of(String.valueOf(pid))).build();
-        } catch (IOException | InterruptedException e) {
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
-            throw new IllegalStateException("mongorestore failed for collection " + unit.getTableName(), e);
-        }
-    }
-
-    private String s3Prefix(WorkUnit unit) {
-        return S3_KEY_PREFIX + unit.getOperationId() + "/" + unit.getTableName() + "/";
-    }
-
-    private void uploadDirectory(S3Client s3, Path dir, WorkUnit unit) throws IOException {
-        try (Stream<Path> files = Files.walk(dir)) {
-            for (Path file : files.filter(Files::isRegularFile).toList()) {
-                String key = s3Prefix(unit) + dir.relativize(file);
-                s3.putObject(PutObjectRequest.builder().bucket(awsClientProvider.getStagingBucket()).key(key).build(),
-                        RequestBody.fromFile(file));
-            }
-        }
-    }
-
-    private void downloadDirectory(S3Client s3, Path targetDir, WorkUnit unit) throws IOException {
-        Path bsonFile = targetDir.resolve(resolveConfig(unit.getDestConnectionRef()).getDatabase())
-                .resolve(unit.getTableName() + ".bson");
-        Files.createDirectories(bsonFile.getParent());
-        s3.getObject(GetObjectRequest.builder()
-                .bucket(awsClientProvider.getStagingBucket())
-                .key(s3Prefix(unit) + resolveConfig(unit.getDestConnectionRef()).getDatabase() + "/" + unit.getTableName() + ".bson")
-                .build(), bsonFile);
-    }
-
-    private void deleteRecursively(Path dir) throws IOException {
-        if (!Files.exists(dir)) {
-            return;
-        }
-        try (Stream<Path> paths = Files.walk(dir)) {
-            paths.sorted((a, b) -> b.compareTo(a)).forEach(p -> {
-                try {
-                    Files.deleteIfExists(p);
-                } catch (IOException ignored) {
+    /** Writes each document's own BSON after its length, then a null. Indexes and collection options are not included. */
+    private WorkUnitResult doExport(WorkUnit unit, DispatchParams params) throws SQLException {
+        RateController controller = params.controller();
+        MongoDBConnectionConfig source = resolveConfig(unit.getSourceConnectionRef());
+        return staging().export(unit, out -> {
+            try (MongoClient client = connect(source);
+                    MongoCursor<RawBsonDocument> documents = documents(client, source, unit.getTableName())) {
+                while (documents.hasNext()) {
+                    if (controller.cancelled()) {
+                        throw new CancellationException("Cancelled");
+                    }
+                    Staging.writeValue(out, bytes(documents.next()));
                 }
-            });
+                Staging.writeValue(out, null);
+            }
+        });
+    }
+
+    private WorkUnitResult doImport(WorkUnit unit, DispatchParams params) {
+        MongoDBConnectionConfig dest = resolveConfig(unit.getDestConnectionRef());
+        try (DataInputStream export = staging().open(unit); MongoClient client = connect(dest)) {
+            MongoCollection<RawBsonDocument> target = client.getDatabase(dest.getDatabase())
+                    .getCollection(unit.getTableName(), RawBsonDocument.class);
+            Iterator<RawBsonDocument> documents = new Iterator<>() {
+                private byte[] next = Staging.readValue(export);
+
+                @Override
+                public boolean hasNext() {
+                    return next != null;
+                }
+
+                @Override
+                public RawBsonDocument next() {
+                    if (next == null) {
+                        throw new NoSuchElementException();
+                    }
+                    RawBsonDocument document = new RawBsonDocument(next);
+                    try {
+                        next = Staging.readValue(export);
+                    } catch (IOException e) {
+                        throw new IllegalStateException("Reading the export failed: " + e, e);
+                    }
+                    return document;
+                }
+            };
+            return AdaptiveBatchPump.run(documents, COPY_BATCH_DOCS, batch -> insertBatch(target, batch),
+                    params.controller(), MAX_ATTEMPTS_PER_BATCH).toWorkUnitResult();
+        } catch (IOException e) {
+            throw new IllegalStateException("Reading the export failed: " + e, e);
         }
+    }
+
+    private Staging staging() {
+        return new Staging(awsClientProvider.getStagingS3Client(), awsClientProvider.getStagingBucket(), "mongodb");
     }
 
     @Override
     public WorkUnitResult execute(WorkUnit unit, DispatchParams params) {
         try {
             return switch (unit.getType()) {
-                case EXPORT -> awsClientProvider == null ? WorkUnitResult.unsupported(CONNECTOR_TYPE, unit) : doExport(unit);
-                case IMPORT -> awsClientProvider == null ? WorkUnitResult.unsupported(CONNECTOR_TYPE, unit) : doImport(unit);
+                case EXPORT -> exports() ? doExport(unit, params) : WorkUnitResult.unsupported(CONNECTOR_TYPE, unit);
+                case IMPORT -> exports() ? doImport(unit, params) : WorkUnitResult.unsupported(CONNECTOR_TYPE, unit);
                 case VALIDATE -> doValidate(unit);
                 case REMEDIATE -> doRemediate(unit);
                 case COPY -> doCopy(unit, params);
                 default -> WorkUnitResult.unsupported(CONNECTOR_TYPE, unit);
             };
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | SQLException e) {
             log.error("{} work unit failed for collection {} (operation {}): {}",
                     unit.getType(), unit.getTableName(), unit.getOperationId(), e.getMessage());
             return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED).failureReason(e.getMessage()).build();
@@ -351,16 +292,24 @@ public class MongoDBConnector implements LaminarConnector {
     private ContentDigest digest(MongoDBConnectionConfig config, String collectionName) {
         ContentDigest digest = new ContentDigest();
         try (MongoClient client = connect(config);
-                MongoCursor<RawBsonDocument> documents = client.getDatabase(config.getDatabase())
-                        .getCollection(collectionName, RawBsonDocument.class).find().batchSize(1_000).iterator()) {
+                MongoCursor<RawBsonDocument> documents = documents(client, config, collectionName)) {
             while (documents.hasNext()) {
-                ByteBuffer bson = documents.next().getByteBuffer().asNIO();
-                byte[] bytes = new byte[bson.remaining()];
-                bson.get(bytes);
-                digest.add(bytes).endItem();
+                digest.add(bytes(documents.next())).endItem();
             }
         }
         return digest;
+    }
+
+    private static MongoCursor<RawBsonDocument> documents(MongoClient client, MongoDBConnectionConfig config, String collection) {
+        return client.getDatabase(config.getDatabase()).getCollection(collection, RawBsonDocument.class).find()
+                .batchSize(1_000).iterator();
+    }
+
+    private static byte[] bytes(RawBsonDocument document) {
+        ByteBuffer bson = document.getByteBuffer().asNIO();
+        byte[] bytes = new byte[bson.remaining()];
+        bson.get(bytes);
+        return bytes;
     }
 
     private long documentCount(MongoDBConnectionConfig config, String collectionName) {
@@ -392,9 +341,7 @@ public class MongoDBConnector implements LaminarConnector {
      * in _id order, so the copy reports a resume cursor and a restart reads only later _ids.
      */
     private WorkUnitResult doCopy(WorkUnit unit, DispatchParams params) {
-        RateController controller = params.getRateController() != null
-                ? params.getRateController()
-                : RateController.fixed(params.getConcurrency());
+        RateController controller = params.controller();
         MongoDBConnectionConfig source = resolveConfig(unit.getSourceConnectionRef());
         MongoDBConnectionConfig dest = resolveConfig(unit.getDestConnectionRef());
         String collection = unit.getTableName();
@@ -434,7 +381,7 @@ public class MongoDBConnector implements LaminarConnector {
         return Filters.or(Filters.gt("_id", after), Filters.not(sameType));
     }
 
-    public static List<Document> insertBatch(MongoCollection<Document> target, List<Document> batch) {
+    public static <T> List<T> insertBatch(MongoCollection<T> target, List<T> batch) {
         try {
             target.insertMany(batch, new InsertManyOptions().ordered(false));
             return List.of();
@@ -443,7 +390,7 @@ public class MongoDBConnector implements LaminarConnector {
                     || e.getWriteErrors().stream().anyMatch(w -> w.getCode() != RATE_LIMITED && w.getCode() != DUPLICATE_KEY)) {
                 throw e;
             }
-            List<Document> rejected = new ArrayList<>();
+            List<T> rejected = new ArrayList<>();
             for (BulkWriteError error : e.getWriteErrors()) {
                 if (error.getCode() == RATE_LIMITED) {
                     rejected.add(batch.get(error.getIndex()));

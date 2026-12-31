@@ -1,5 +1,9 @@
 package io.laminarplatform.connector;
 
+import java.io.DataInputStream;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -11,11 +15,15 @@ import java.sql.Types;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.stream.Collectors;
 
+import io.laminarplatform.connector.aws.AwsClientProvider;
+import io.laminarplatform.connector.spi.MigrationMode;
 import io.laminarplatform.connector.spi.WorkUnit;
 import io.laminarplatform.connector.spi.WorkUnitOutcome;
 import jakarta.annotation.PostConstruct;
@@ -35,6 +43,8 @@ public abstract class JdbcConnector implements LaminarConnector {
     private final String connectorType;
     private final JdbcCopy.Dialect dialect;
     private final ConnectorRegistry connectorRegistry;
+    /** Holds exports on their way to the destination. Null means item copy only. */
+    private final AwsClientProvider staging;
 
     private volatile JdbcCopy.ConnectionFactory lastUsed;
 
@@ -60,6 +70,10 @@ public abstract class JdbcConnector implements LaminarConnector {
         return connection;
     }
 
+    protected List<MigrationMode> migrationModes() {
+        return AwsClientProvider.migrationModes(staging);
+    }
+
     @PostConstruct
     public void register() {
         connectorRegistry.register(connectorType, this);
@@ -82,6 +96,10 @@ public abstract class JdbcConnector implements LaminarConnector {
             case VALIDATE -> doValidate(unit);
             case REMEDIATE -> doRemediate(unit);
             case COPY -> doCopy(unit, params);
+            case EXPORT -> migrationModes().contains(MigrationMode.EXPORT_IMPORT)
+                    ? doExport(unit, params) : WorkUnitResult.unsupported(connectorType, unit);
+            case IMPORT -> migrationModes().contains(MigrationMode.EXPORT_IMPORT)
+                    ? doImport(unit, params) : WorkUnitResult.unsupported(connectorType, unit);
             default -> WorkUnitResult.unsupported(connectorType, unit);
         };
     }
@@ -115,26 +133,58 @@ public abstract class JdbcConnector implements LaminarConnector {
         }
     }
 
-    /** A job id is the process id of a dump tool. */
-    @Override
-    public JobStatus queryJobStatus(String jobId) {
-        return JobStatus.ofProcess(jobId);
-    }
-
     /**
      * Streams the source table into the existing destination table through the RateController.
      * The source figures it reports are the catalogue's estimates.
      */
     private WorkUnitResult doCopy(WorkUnit unit, DispatchParams params) throws SQLException {
-        RateController controller = params.getRateController() != null
-                ? params.getRateController()
-                : RateController.fixed(params.getConcurrency());
         AdaptiveBatchPump.Result result = JdbcCopy.copy(dialect, use(unit.getSourceConnectionRef()),
-                use(unit.getDestConnectionRef()), unit.getTableName(), controller,
+                use(unit.getDestConnectionRef()), unit.getTableName(), params.controller(),
                 params.getResumeAfter(), params.getCursorListener());
         log.info("COPY of table {} (operation {}): {} rows, {} inserts",
                 unit.getTableName(), unit.getOperationId(), result.getItemsWritten(), result.getOpsIssued());
         return result.toWorkUnitResult();
+    }
+
+    /**
+     * Writes the column names, each with whether it is binary, then the rows, each after a true, then a false.
+     * Values are in the database's own text form, so any type the database can read back survives.
+     */
+    private WorkUnitResult doExport(WorkUnit unit, DispatchParams params) throws SQLException {
+        RateController controller = params.controller();
+        return staging().export(unit, out -> read(dialect, use(unit.getSourceConnectionRef()), unit.getTableName(),
+                new ArrayList<>(), (columns, binary, rows) -> {
+                    out.writeInt(binary.length);
+                    for (int i = 0; i < binary.length; i++) {
+                        out.writeUTF(columns.get(i));
+                        out.writeBoolean(binary[i]);
+                    }
+                    while (rows.next()) {
+                        if (controller.cancelled()) {
+                            throw new CancellationException("Cancelled");
+                        }
+                        out.writeBoolean(true);
+                        for (int i = 0; i < binary.length; i++) {
+                            String text = binary[i] ? null : rows.getString(i + 1);
+                            Staging.writeValue(out, binary[i] ? rows.getBytes(i + 1)
+                                    : text == null ? null : text.getBytes(StandardCharsets.UTF_8));
+                        }
+                    }
+                    out.writeBoolean(false);
+                }));
+    }
+
+    private WorkUnitResult doImport(WorkUnit unit, DispatchParams params) throws SQLException {
+        try (DataInputStream export = staging().open(unit)) {
+            return JdbcCopy.load(dialect, export, use(unit.getDestConnectionRef()), unit.getTableName(), params.controller())
+                    .toWorkUnitResult();
+        } catch (IOException e) {
+            throw new IllegalStateException("Reading the export failed: " + e.getMessage(), e);
+        }
+    }
+
+    private Staging staging() {
+        return new Staging(staging.getStagingS3Client(), staging.getStagingBucket(), connectorType.toLowerCase(Locale.ROOT));
     }
 
     private WorkUnitResult doValidate(WorkUnit unit) throws SQLException {
@@ -182,11 +232,39 @@ public abstract class JdbcConnector implements LaminarConnector {
     }
 
     /**
-     * Reads every row. The first call, with no columns, reads all of them and fills in their names; the second
-     * then reads the same ones whatever their order in its table. A column must have the same type on both sides.
+     * The first call, with no columns, reads all of them and fills in their names; the second then reads the same
+     * ones whatever their order in its table. A column must have the same type on both sides.
      */
     private static ContentDigest digest(JdbcCopy.Dialect dialect, JdbcCopy.ConnectionFactory target, String tableName,
             List<String> columns) throws SQLException {
+        ContentDigest digest = new ContentDigest();
+        try {
+            read(dialect, target, tableName, columns, (names, binary, rows) -> {
+                while (rows.next()) {
+                    for (int i = 0; i < binary.length; i++) {
+                        if (binary[i]) {
+                            digest.add(rows.getBytes(i + 1));
+                        } else {
+                            digest.add(rows.getString(i + 1)); // the database's own text form of any other type
+                        }
+                    }
+                    digest.endItem();
+                }
+            });
+        } catch (IOException e) {
+            throw new UncheckedIOException(e); // a digest does no I/O
+        }
+        return digest;
+    }
+
+    @FunctionalInterface
+    private interface RowReader {
+        void read(List<String> columns, boolean[] binary, ResultSet rows) throws SQLException, IOException;
+    }
+
+    /** Streams the given columns of every row, or all of them, whose names it adds, if none are given. */
+    private static void read(JdbcCopy.Dialect dialect, JdbcCopy.ConnectionFactory target, String tableName,
+            List<String> columns, RowReader reader) throws SQLException, IOException {
         String select = columns.isEmpty() ? "*"
                 : columns.stream().map(column -> JdbcCopy.quoteName(dialect, column)).collect(Collectors.joining(", "));
         try (Connection connection = target.open()) {
@@ -203,20 +281,11 @@ public abstract class JdbcConnector implements LaminarConnector {
                         if (columns.size() == i) {
                             columns.add(meta.getColumnName(i + 1));
                         }
-                        binary[i] = BINARY_TYPES.contains(meta.getColumnType(i + 1));
+                        // MySQL's BIT is binary too, but not PostgreSQL's lower-case bit, nor its bool, also Types.BIT.
+                        binary[i] = BINARY_TYPES.contains(meta.getColumnType(i + 1))
+                                || "BIT".equals(meta.getColumnTypeName(i + 1));
                     }
-                    ContentDigest digest = new ContentDigest();
-                    while (rows.next()) {
-                        for (int i = 0; i < binary.length; i++) {
-                            if (binary[i]) {
-                                digest.add(rows.getBytes(i + 1));
-                            } else {
-                                digest.add(rows.getString(i + 1)); // the database's own text form of any other type
-                            }
-                        }
-                        digest.endItem();
-                    }
-                    return digest;
+                    reader.read(columns, binary, rows);
                 }
             }
         }
