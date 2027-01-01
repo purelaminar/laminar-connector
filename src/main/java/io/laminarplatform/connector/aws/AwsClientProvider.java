@@ -21,6 +21,8 @@ import software.amazon.awssdk.http.apache.ApacheHttpClient;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClientBuilder;
+import software.amazon.awssdk.services.dynamodb.streams.DynamoDbStreamsClient;
+import software.amazon.awssdk.services.dynamodb.streams.DynamoDbStreamsClientBuilder;
 import software.amazon.awssdk.services.ec2.Ec2Client;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.sts.StsClient;
@@ -52,6 +54,7 @@ public class AwsClientProvider {
     private final Map<Key, DynamoDbClient> sourceDynamoDbClients = new ConcurrentHashMap<>();
     private final Map<Key, DynamoDbClient> destinationDynamoDbClients = new ConcurrentHashMap<>();
     private final Map<Key, DynamoDbClient> destinationNoRetryDynamoDbClients = new ConcurrentHashMap<>();
+    private final Map<Key, DynamoDbStreamsClient> sourceDynamoDbStreamsClients = new ConcurrentHashMap<>();
     private final Map<Key, S3Client> sourceS3Clients = new ConcurrentHashMap<>();
     private final Map<Key, S3Client> destinationS3Clients = new ConcurrentHashMap<>();
     private final Map<Key, Ec2Client> sourceEc2Clients = new ConcurrentHashMap<>();
@@ -160,6 +163,14 @@ public class AwsClientProvider {
                 k -> dynamoDb(region, credentials(sourceCredentials, k)).build());
     }
 
+    public DynamoDbStreamsClient getSourceDynamoDbStreamsClient(Region region, TenantRole role) {
+        return sourceDynamoDbStreamsClients.computeIfAbsent(new Key(region, role), k -> {
+            DynamoDbStreamsClientBuilder builder = DynamoDbStreamsClient.builder().region(region)
+                    .credentialsProvider(credentials(sourceCredentials, k));
+            return (dynamoDbEndpoint == null ? builder : builder.endpointOverride(dynamoDbEndpoint)).build();
+        });
+    }
+
     public DynamoDbClient getDestinationDynamoDbClient(Region region) {
         return getDestinationDynamoDbClient(region, null);
     }
@@ -232,6 +243,7 @@ public class AwsClientProvider {
     @PreDestroy
     public void closeAll() {
         sourceDynamoDbClients.values().forEach(DynamoDbClient::close);
+        sourceDynamoDbStreamsClients.values().forEach(DynamoDbStreamsClient::close);
         destinationDynamoDbClients.values().forEach(DynamoDbClient::close);
         destinationNoRetryDynamoDbClients.values().forEach(DynamoDbClient::close);
         sourceS3Clients.values().forEach(S3Client::close);

@@ -16,8 +16,7 @@ Amazon DynamoDB, Amazon S3, Amazon EBS, PostgreSQL, MySQL, Oracle, MongoDB, Cass
 
 | Engine | Moves data by |
 |---|---|
-| PostgreSQL, MySQL, MongoDB | Direct copy, export and import, or live sync |
-| DynamoDB | Direct copy, or export and import |
+| PostgreSQL, MySQL, MongoDB, DynamoDB | Direct copy, export and import, or live sync |
 | Oracle, Cassandra, Redis | Direct copy |
 | S3, EBS, Bigtable, Cosmos DB | Export and import |
 
@@ -40,16 +39,16 @@ Exports go through an S3 bucket you configure with `laminar.aws.staging-bucket` 
 
 ### Live sync
 
-PostgreSQL 13, MySQL 8.0 or MongoDB 6.0, or later. The source stays in use while its tables are copied; writes stop only for the cutover. Run these
+PostgreSQL 13, MySQL 8.0 or MongoDB 6.0, or later, or DynamoDB. The source stays in use while its tables are copied; writes stop only for the cutover. Run these
 work units with the same `operationId`, and `tableNames` set to every table:
 
 1. `SYNC_START` checks both sides and makes the source keep its changes. It waits for transactions open on the source.
-   MySQL and MongoDB do not remember how far the sync is, so `DispatchParams.cursorListener` is told. Save the latest cursor, and give it
+   MySQL, MongoDB and DynamoDB do not remember how far the sync is, so `DispatchParams.cursorListener` is told. Save the latest cursor, and give it
    back as `resumeAfter` to every later `SYNC` and `SYNC_CUTOVER`, which report newer ones.
 2. `COPY`, once for each table, with `tableName` as well.
 3. `SYNC` applies the changes until `RateController.cancelled()` is true. It can be stopped or killed, and run again, at any
    time. `DispatchParams.syncListener` is told how many bytes of log it is behind, or for
-   MongoDB how many seconds, and how many bytes the source is keeping.
+   MongoDB and DynamoDB how many seconds, and how many bytes the source is keeping.
 4. Stop the writes, and the `SYNC`. Then `SYNC_CUTOVER` applies what is left and sets the destination's sequences or `AUTO_INCREMENT`. It fails if it
    sees the source still being written to; run it again after stopping the writes. It cannot see a write that comes later.
 5. `VALIDATE` each table, then `SYNC_STOP`.
@@ -99,6 +98,23 @@ gone, the sync has to start over. `SYNC_STOP` has nothing to do, and the bytes k
 - **The cutover cannot see a transaction that is still open** on the source. It watches for changes for 2 seconds, and then it is up
   to you that nothing writes any more. MongoDB ends a transaction after 60 seconds, unless it is set up otherwise.
 - Tested with MongoDB 6.0 and 8.0, not with Atlas. Amazon DocumentDB and Azure Cosmos DB cannot be the source.
+
+#### DynamoDB
+
+**AWS keeps changes for 24 hours.** The copy, or any time the sync is stopped, has to be shorter than that, or the sync has to
+start over. `SYNC_STOP` has nothing to do, and the bytes kept are always 0.
+
+- **Source:** each table needs a stream with the view type `NEW_IMAGE` or `NEW_AND_OLD_IMAGES`. The sync does not turn it on. No more than
+  one other consumer should read it, as AWS allows two for each shard.
+- **Destination:** the same tables, empty, with the same primary key. Turn on Time to Live there only after the cutover: items
+  that it deletes are missing in the comparison.
+- **Permissions on the source:** `dynamodb:DescribeTable` and `Scan` on the tables, `DescribeStream`, `GetShardIterator` and `GetRecords` on their
+  streams. **On the destination:** `DescribeTable`, `Scan` and `BatchWriteItem`.
+- **The copy uses consistent reads,** at twice the usual read cost.
+- **The cutover compares the contents of the tables,** because AWS does not say whether a stream was read up to its end. So it takes as long
+  as reading both sides in full, at twice the usual read cost, and writes have to stay stopped. It fails if an item differs.
+- **Has to start over:** after a source table is deleted and created again, or its stream is turned off.
+- Tested with DynamoDB Local and a simulated stream with splits, not with AWS.
 
 ## Validation
 
