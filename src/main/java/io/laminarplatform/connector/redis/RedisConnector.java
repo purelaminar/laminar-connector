@@ -39,7 +39,9 @@ import io.laminarplatform.connector.spi.Target;
 import io.laminarplatform.connector.spi.TargetRegistry;
 import io.laminarplatform.connector.spi.WorkUnit;
 import io.laminarplatform.connector.spi.WorkUnitOutcome;
+import io.laminarplatform.connector.spi.WorkUnitType;
 import io.laminarplatform.connector.subprocess.ConnectorOp;
+import io.lettuce.core.ClientOptions;
 import io.lettuce.core.KeyScanCursor;
 import io.lettuce.core.Range;
 import io.lettuce.core.RedisClient;
@@ -79,6 +81,9 @@ public class RedisConnector implements LaminarConnector {
     private static final int BATCH_KEYS = 25;
     private static final int SCAN_PAGE = 500;
     private static final int COMMAND_TIMEOUT_SECONDS = 60;
+    /** How far apart the same key may expire on the two sides, which are not asked at the same moment. */
+    static final long SAME_TTL_MS = 2_000;
+    private static final WorkUnitResult SYNCED = WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS).build();
 
     private final TargetRegistry targetRegistry;
     private final CredentialResolver<RedisCredentials> credentialResolver;
@@ -96,7 +101,7 @@ public class RedisConnector implements LaminarConnector {
         return CapabilitySet.builder()
                 .supportsChecksum(true)
                 .supportsOutOfBandTelemetry(true)
-                .migrationModes(List.of(MigrationMode.ITEM_COPY))
+                .migrationModes(List.of(MigrationMode.ITEM_COPY, MigrationMode.LIVE_SYNC))
                 .supportedProbeShapes(List.of(ProbeShape.READ_PROBE))
                 .maxConcurrentOps(25)
                 .supportedRemediationActions(List.of(
@@ -156,11 +161,20 @@ public class RedisConnector implements LaminarConnector {
                 case VALIDATE -> doValidate(unit);
                 case REMEDIATE -> doRemediate(unit);
                 case COPY -> doCopy(unit, params);
+                case SYNC_START -> {
+                    liveSync(unit, params).check();
+                    yield SYNCED;
+                }
+                case SYNC, SYNC_CUTOVER -> {
+                    liveSync(unit, params).follow(unit.getType() == WorkUnitType.SYNC_CUTOVER);
+                    yield SYNCED;
+                }
+                case SYNC_STOP -> SYNCED; // the source keeps nothing for a sync
                 default -> WorkUnitResult.unsupported(CONNECTOR_TYPE, unit);
             };
         } catch (RuntimeException e) {
             log.error("{} work unit failed for keys {} (operation {}): {}",
-                    unit.getType(), unit.getTableName(), unit.getOperationId(), e.getMessage());
+                    unit.getType(), ObjectUtils.defaultIfNull(unit.getTableName(), unit.getTableNames()), unit.getOperationId(), e.getMessage());
             return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED).failureReason(e.getMessage()).build();
         }
     }
@@ -181,6 +195,10 @@ public class RedisConnector implements LaminarConnector {
         }
     }
 
+    private RedisLiveSync liveSync(WorkUnit unit, DispatchParams params) {
+        return new RedisLiveSync(() -> connectOnce(unit.getSourceConnectionRef()), () -> connectOnce(unit.getDestConnectionRef()), unit.getTableNames(), params);
+    }
+
     // shortcut: a value is held in memory whole; copy huge collections piecewise if one ever exhausts the heap.
     private static List<byte[]> copyKeys(Session source, Session dest, List<byte[]> keys) {
         List<RedisFuture<byte[]>> dumps = new ArrayList<>();
@@ -196,9 +214,7 @@ public class RedisConnector implements LaminarConnector {
             if (value == null || ttlMs == -2) {
                 continue; // expired or deleted since the scan
             }
-            // RESTORE reads 0 as "never expires", which is what PTTL calls -1.
-            long restoreTtl = ttlMs == -1 ? 0 : Math.max(1, ttlMs);
-            restores.add(dest.connection().async().restore(keys.get(i), value, RestoreArgs.Builder.ttl(restoreTtl)));
+            restores.add(dest.connection().async().restore(keys.get(i), value, lifetime(ttlMs)));
         }
         for (RedisFuture<String> restore : restores) {
             try {
@@ -212,7 +228,12 @@ public class RedisConnector implements LaminarConnector {
         return List.of();
     }
 
-    private static <T> T await(RedisFuture<T> future) {
+    /** RESTORE reads 0 as "never expires", which is what PTTL calls -1. */
+    static RestoreArgs lifetime(long ttlMs) {
+        return RestoreArgs.Builder.ttl(ttlMs == -1 ? 0 : Math.max(1, ttlMs));
+    }
+
+    static <T> T await(RedisFuture<T> future) {
         try {
             return future.get(COMMAND_TIMEOUT_SECONDS, TimeUnit.SECONDS);
         } catch (InterruptedException e) {
@@ -241,8 +262,29 @@ public class RedisConnector implements LaminarConnector {
         }
         long sourceCount = keyCount(unit.getSourceConnectionRef(), unit.getTableName());
         long destCount = keyCount(unit.getDestConnectionRef(), unit.getTableName());
+        if (sourceCount != destCount) { // perhaps only because keys expired between the two counts
+            try (Session source = connect(unit.getSourceConnectionRef()); Session dest = connect(unit.getDestConnectionRef())) {
+                Set<ByteBuffer> here = keys(source, unit.getTableName());
+                Set<ByteBuffer> there = keys(dest, unit.getTableName());
+                long both = here.stream().filter(there::contains).count();
+                sourceCount = both + missing(here, there, source, dest);
+                destCount = both + missing(there, here, dest, source);
+            }
+        }
         return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS).sourceCount(sourceCount).destCount(destCount)
                 .validationMismatch(sourceCount != destCount).build();
+    }
+
+    /** How many keys one side has and the other lacks, leaving out those that expire about now. */
+    private static long missing(Set<ByteBuffer> keys, Set<ByteBuffer> others, Session side, Session other) {
+        long missing = 0;
+        for (ByteBuffer key : keys) {
+            if (!others.contains(key) && other.connection().sync().exists(key.array()) == 0) {
+                long ttlMs = side.connection().sync().pttl(key.array());
+                missing += ttlMs == -1 || ttlMs > SAME_TTL_MS ? 1 : 0;
+            }
+        }
+        return missing;
     }
 
     /**
@@ -335,6 +377,15 @@ public class RedisConnector implements LaminarConnector {
     }
 
     private Session connect(Target target) {
+        return connect(target, true);
+    }
+
+    /** Fails once the connection is lost, because what the server did meanwhile is unknown. */
+    private Session connectOnce(String connectionRef) {
+        return connect(targetRegistry.require(connectionRef), false);
+    }
+
+    private Session connect(Target target, boolean reconnect) {
         Map<String, String> config = ObjectUtils.defaultIfNull(target.getConnectionConfig(), Map.of());
         RedisCredentials credentials = credentialResolver.resolve(target.getCredentialRef());
         RedisURI.Builder uri = RedisURI.builder()
@@ -343,10 +394,15 @@ public class RedisConnector implements LaminarConnector {
                 .withDatabase(Integer.parseInt(StringUtils.defaultIfBlank(config.get("database"), "0")))
                 .withSsl(!"false".equalsIgnoreCase(config.get("tls")));
         if (StringUtils.isNotBlank(credentials.getPassword())) {
-            uri.withAuthentication(StringUtils.defaultIfBlank(credentials.getUsername(), "default"),
-                    credentials.getPassword().toCharArray());
+            char[] password = credentials.getPassword().toCharArray();
+            if (StringUtils.isBlank(credentials.getUsername())) {
+                uri.withPassword(password); // before Redis 6 there are no user names, and giving one is an error
+            } else {
+                uri.withAuthentication(credentials.getUsername(), password);
+            }
         }
         RedisClient client = RedisClient.create(uri.build());
+        client.setOptions(ClientOptions.builder().autoReconnect(reconnect).build());
         try {
             Session session = new Session(client, client.connect(ByteArrayCodec.INSTANCE));
             // One node of a cluster holds only some of the keys, so the copy would silently miss the rest.
@@ -360,7 +416,7 @@ public class RedisConnector implements LaminarConnector {
     }
 
     /** Closing the connection alone leaves the client's threads running. */
-    private record Session(RedisClient client, StatefulRedisConnection<byte[], byte[]> connection) implements AutoCloseable {
+    record Session(RedisClient client, StatefulRedisConnection<byte[], byte[]> connection) implements AutoCloseable {
         @Override
         public void close() {
             connection.close();
@@ -369,7 +425,7 @@ public class RedisConnector implements LaminarConnector {
     }
 
     /** The keys under a prefix, a SCAN page at a time. */
-    private static final class KeyIterator implements Iterator<byte[]> {
+    static final class KeyIterator implements Iterator<byte[]> {
         private final Session session;
         private final ScanArgs args;
         private ScanCursor cursor = ScanCursor.INITIAL;
