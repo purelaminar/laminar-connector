@@ -1,14 +1,10 @@
 package io.laminarplatform.connector.cosmosdb;
 
-import java.io.BufferedReader;
-import java.io.BufferedWriter;
+import java.io.DataInputStream;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 
 import com.azure.cosmos.ConsistencyLevel;
@@ -32,6 +28,8 @@ import io.laminarplatform.connector.DispatchParams;
 import io.laminarplatform.connector.HealthStatus;
 import io.laminarplatform.connector.LaminarConnector;
 import io.laminarplatform.connector.ProbeShape;
+import io.laminarplatform.connector.RateController;
+import io.laminarplatform.connector.Staging;
 import io.laminarplatform.connector.WorkUnitResult;
 import io.laminarplatform.connector.aws.AwsClientProvider;
 import io.laminarplatform.connector.spi.Target;
@@ -45,10 +43,6 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.ObjectUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.stereotype.Component;
-import software.amazon.awssdk.core.sync.RequestBody;
-import software.amazon.awssdk.services.s3.S3Client;
-import software.amazon.awssdk.services.s3.model.GetObjectRequest;
-import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 
 @Slf4j
 @Component
@@ -56,7 +50,6 @@ import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 public class CosmosDBConnector implements LaminarConnector {
 
     public static final String CONNECTOR_TYPE = "AZURE_COSMOSDB";
-    private static final String S3_KEY_PREFIX = "cosmosdb/";
     private static final String COUNT_QUERY = "SELECT VALUE COUNT(1) FROM c";
     private static final String SELECT_ALL_QUERY = "SELECT * FROM c";
 
@@ -114,8 +107,8 @@ public class CosmosDBConnector implements LaminarConnector {
     public WorkUnitResult execute(WorkUnit unit, DispatchParams params) {
         try {
             return switch (unit.getType()) {
-                case EXPORT -> doExport(unit);
-                case IMPORT -> doImport(unit);
+                case EXPORT -> doExport(unit, params);
+                case IMPORT -> doImport(unit, params);
                 case VALIDATE -> doValidate(unit);
                 default -> WorkUnitResult.unsupported(CONNECTOR_TYPE, unit);
             };
@@ -126,17 +119,17 @@ public class CosmosDBConnector implements LaminarConnector {
         }
     }
 
-    private WorkUnitResult doExport(WorkUnit unit) throws IOException {
+    private WorkUnitResult doExport(WorkUnit unit, DispatchParams params) {
         CosmosDBConnectionConfig config = resolveConfig(unit.getSourceConnectionRef());
         try (CosmosClient client = buildClient(config)) {
-            return exportFrom(container(client, config, unit.getTableName()), unit);
+            return exportFrom(container(client, config, unit.getTableName()), unit, params.controller());
         }
     }
 
-    private WorkUnitResult doImport(WorkUnit unit) throws IOException {
+    private WorkUnitResult doImport(WorkUnit unit, DispatchParams params) throws IOException {
         CosmosDBConnectionConfig config = resolveConfig(unit.getDestConnectionRef());
         try (CosmosClient client = buildClient(config)) {
-            return importInto(container(client, config, unit.getTableName()), config, unit);
+            return importInto(container(client, config, unit.getTableName()), config, unit, params.controller());
         }
     }
 
@@ -150,57 +143,27 @@ public class CosmosDBConnector implements LaminarConnector {
         }
     }
 
-    WorkUnitResult exportFrom(CosmosContainer container, WorkUnit unit) throws IOException {
-        Path dumpFile = Files.createTempFile("laminar-cosmosdb-export-", ".jsonl");
-        long itemCount = 0;
-        CosmosPagedIterable<JsonNode> items = container.queryItems(SELECT_ALL_QUERY, new CosmosQueryRequestOptions(), JsonNode.class);
-        try (BufferedWriter writer = Files.newBufferedWriter(dumpFile, StandardCharsets.UTF_8)) {
-            for (JsonNode item : items) {
-                writer.write(objectMapper.writeValueAsString(item));
-                writer.newLine();
-                itemCount++;
-            }
-        }
-
-        S3Client s3 = awsClientProvider.getStagingS3Client();
-        String key = s3Key(unit);
-        long bytes = Files.size(dumpFile);
-        s3.putObject(PutObjectRequest.builder().bucket(awsClientProvider.getStagingBucket()).key(key).build(),
-                RequestBody.fromFile(dumpFile));
-        Files.deleteIfExists(dumpFile);
-
-        return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS)
-                .exportArn("s3://" + awsClientProvider.getStagingBucket() + "/" + key)
-                .opsCompleted((int) itemCount)
-                .jobId(Optional.of(key))
-                .bytesTransferred(bytes)
-                .build();
+    WorkUnitResult exportFrom(CosmosContainer container, WorkUnit unit, RateController controller) {
+        return staging().exportValues(unit, container.queryItems(SELECT_ALL_QUERY, new CosmosQueryRequestOptions(), JsonNode.class)
+                .iterator(), objectMapper::writeValueAsBytes, controller);
     }
 
     /** Cosmos partition-key paths such as "/id" are valid JSON Pointers. */
-    WorkUnitResult importInto(CosmosContainer container, CosmosDBConnectionConfig config, WorkUnit unit) throws IOException {
-        Path stagingFile = Files.createTempFile("laminar-cosmosdb-import-", ".jsonl");
-        Files.delete(stagingFile); // getObject refuses to overwrite a file
-        S3Client s3 = awsClientProvider.getStagingS3Client();
-        s3.getObject(GetObjectRequest.builder().bucket(awsClientProvider.getStagingBucket()).key(s3Key(unit)).build(),
-                stagingFile);
-
+    WorkUnitResult importInto(CosmosContainer container, CosmosDBConnectionConfig config, WorkUnit unit, RateController controller)
+            throws IOException {
         long itemCount = 0;
-        try (BufferedReader reader = Files.newBufferedReader(stagingFile, StandardCharsets.UTF_8)) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                if (StringUtils.isBlank(line)) {
-                    continue;
-                }
-                JsonNode item = objectMapper.readTree(line);
+        try (DataInputStream export = staging().open(unit)) {
+            for (Iterator<byte[]> items = Staging.values(export, controller); items.hasNext(); itemCount++) {
+                JsonNode item = objectMapper.readTree(items.next());
                 String partitionKeyValue = item.at(config.getPartitionKeyPath()).asText();
                 container.upsertItem(item, new PartitionKey(partitionKeyValue), new CosmosItemRequestOptions());
-                itemCount++;
             }
-        } finally {
-            Files.deleteIfExists(stagingFile);
         }
         return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS).opsCompleted((int) itemCount).build();
+    }
+
+    private Staging staging() {
+        return new Staging(awsClientProvider.getStagingS3Client(), awsClientProvider.getStagingBucket(), "cosmosdb");
     }
 
     ContentDigest digest(CosmosContainer container) throws IOException {
@@ -257,9 +220,5 @@ public class CosmosDBConnector implements LaminarConnector {
             builder.partitionKeyPath(partitionKeyPath);
         }
         return builder.build();
-    }
-
-    private String s3Key(WorkUnit unit) {
-        return S3_KEY_PREFIX + unit.getOperationId() + "/" + unit.getTableName() + ".jsonl";
     }
 }

@@ -2,10 +2,12 @@ package io.laminarplatform.connector.ebs;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 
 import io.laminarplatform.connector.CapabilityManifest;
 import io.laminarplatform.connector.CapabilitySet;
@@ -15,6 +17,7 @@ import io.laminarplatform.connector.HealthStatus;
 import io.laminarplatform.connector.JobStatus;
 import io.laminarplatform.connector.LaminarConnector;
 import io.laminarplatform.connector.ProbeShape;
+import io.laminarplatform.connector.RateController;
 import io.laminarplatform.connector.RemediationAction;
 import io.laminarplatform.connector.ReversibilityTier;
 import io.laminarplatform.connector.TelemetrySample;
@@ -26,39 +29,53 @@ import io.laminarplatform.connector.spi.WorkUnit;
 import io.laminarplatform.connector.spi.WorkUnitOutcome;
 import io.laminarplatform.connector.subprocess.ConnectorOp;
 import jakarta.annotation.PostConstruct;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.ObjectUtils;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.Validate;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.ec2.Ec2Client;
 import software.amazon.awssdk.services.ec2.model.CopySnapshotRequest;
-import software.amazon.awssdk.services.ec2.model.CopySnapshotResponse;
 import software.amazon.awssdk.services.ec2.model.CreateSnapshotRequest;
 import software.amazon.awssdk.services.ec2.model.DescribeSnapshotsRequest;
+import software.amazon.awssdk.services.ec2.model.Filter;
 import software.amazon.awssdk.services.ec2.model.ModifyVolumeRequest;
 import software.amazon.awssdk.services.ec2.model.Snapshot;
 import software.amazon.awssdk.services.ec2.model.SnapshotState;
 
 @Slf4j
 @Component
-@RequiredArgsConstructor
 public class EbsConnector implements LaminarConnector {
 
     public static final String CONNECTOR_TYPE = "EBS";
     private static final String RESIZE_ACTION_PREFIX = "VOLUME_RESIZE";
-    private static final Duration SNAPSHOT_POLL_TIMEOUT = Duration.ofMinutes(2);
-    private static final Duration SNAPSHOT_POLL_INTERVAL = Duration.ofSeconds(5);
+    private static final Duration SNAPSHOT_POLL_INTERVAL = Duration.ofSeconds(15);
 
     private final TargetRegistry targetRegistry;
     private final AwsClientProvider awsClientProvider;
     private final ConnectorRegistry connectorRegistry;
+    private final Duration pollEvery;
 
-    /** Last used snapshot and region. The connector tracks one snapshot's progress at a time. */
-    private volatile String lastSnapshotId;
-    private volatile Region lastSnapshotRegion;
-    private volatile AwsClientProvider.TenantRole lastSnapshotRole;
+    /** The newest snapshot of any operation. Only for health and telemetry, which are not about one operation. */
+    private volatile StartedSnapshot lastSnapshot;
+
+    private record StartedSnapshot(String snapshotId, Region region, AwsClientProvider.TenantRole role) {
+    }
+
+    @Autowired
+    public EbsConnector(TargetRegistry targetRegistry, AwsClientProvider awsClientProvider, ConnectorRegistry connectorRegistry) {
+        this(targetRegistry, awsClientProvider, connectorRegistry, SNAPSHOT_POLL_INTERVAL);
+    }
+
+    EbsConnector(TargetRegistry targetRegistry, AwsClientProvider awsClientProvider, ConnectorRegistry connectorRegistry,
+            Duration pollEvery) {
+        this.targetRegistry = targetRegistry;
+        this.awsClientProvider = awsClientProvider;
+        this.connectorRegistry = connectorRegistry;
+        this.pollEvery = pollEvery;
+    }
 
     @PostConstruct
     void register() {
@@ -88,13 +105,12 @@ public class EbsConnector implements LaminarConnector {
     /** Not a real latency: less progress remaining is modeled as more delay. */
     @Override
     public Optional<TelemetrySample> readTelemetry() {
-        String snapshotId = lastSnapshotId;
-        Region region = lastSnapshotRegion;
-        if (snapshotId == null || region == null) {
+        StartedSnapshot last = lastSnapshot;
+        if (last == null) {
             return Optional.empty();
         }
-        Ec2Client ec2 = awsClientProvider.getDestinationEc2Client(region, lastSnapshotRole);
-        return describeSnapshot(ec2, snapshotId)
+        Ec2Client ec2 = awsClientProvider.getDestinationEc2Client(last.region(), last.role());
+        return describeSnapshot(ec2, last.snapshotId())
                 .map(Snapshot::progress)
                 .flatMap(this::parsePercent)
                 .map(percent -> TelemetrySample.builder()
@@ -105,10 +121,11 @@ public class EbsConnector implements LaminarConnector {
 
     @Override
     public JobStatus queryJobStatus(String jobId) {
-        if (StringUtils.isBlank(jobId) || lastSnapshotRegion == null) {
+        StartedSnapshot last = lastSnapshot;
+        if (StringUtils.isBlank(jobId) || last == null) {
             return JobStatus.UNKNOWN;
         }
-        Ec2Client ec2 = awsClientProvider.getDestinationEc2Client(lastSnapshotRegion, lastSnapshotRole);
+        Ec2Client ec2 = awsClientProvider.getDestinationEc2Client(last.region(), last.role());
         return describeSnapshot(ec2, jobId)
                 .map(Snapshot::state)
                 .map(this::toJobStatus)
@@ -117,14 +134,13 @@ public class EbsConnector implements LaminarConnector {
 
     @Override
     public HealthStatus healthCheck() {
-        Region region = lastSnapshotRegion;
-        if (region == null) {
+        StartedSnapshot last = lastSnapshot;
+        if (last == null) {
             return HealthStatus.builder().healthy(true).detail("EbsConnector: no bound target to health-check yet").build();
         }
         try {
-            Ec2Client ec2 = awsClientProvider.getDestinationEc2Client(region, lastSnapshotRole);
-            ec2.describeRegions();
-            return HealthStatus.builder().healthy(true).detail("Connected to EC2 in " + region).build();
+            awsClientProvider.getDestinationEc2Client(last.region(), last.role()).describeRegions();
+            return HealthStatus.builder().healthy(true).detail("Connected to EC2 in " + last.region()).build();
         } catch (RuntimeException e) {
             return HealthStatus.builder().healthy(false).detail(e.getMessage()).build();
         }
@@ -151,8 +167,8 @@ public class EbsConnector implements LaminarConnector {
     public WorkUnitResult execute(WorkUnit unit, DispatchParams params) {
         try {
             return switch (unit.getType()) {
-                case EXPORT -> doExport(unit);
-                case IMPORT -> doImport(unit);
+                case EXPORT -> doExport(unit, params);
+                case IMPORT -> doImport(unit, params);
                 case VALIDATE -> unit.isChecksum()
                         ? WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
                                 .failureReason("EBS snapshots can be compared by size only").build()
@@ -167,82 +183,76 @@ public class EbsConnector implements LaminarConnector {
         }
     }
 
-    private WorkUnitResult doExport(WorkUnit unit) {
-        Target source = targetRegistry.require(unit.getSourceConnectionRef());
-        Map<String, String> config = ObjectUtils.defaultIfNull(source.getConnectionConfig(), Map.of());
-        String volumeId = config.get("volumeId");
-        Region sourceRegion = Region.of(config.get("region"));
-        AwsClientProvider.TenantRole role = awsClientProvider.roleFor(source);
-        Ec2Client ec2 = awsClientProvider.getSourceEc2Client(sourceRegion, role);
-
+    private WorkUnitResult doExport(WorkUnit unit, DispatchParams params) {
+        Side source = side(unit.getSourceConnectionRef());
+        Ec2Client ec2 = awsClientProvider.getSourceEc2Client(source.region(), source.role());
         String snapshotId = ec2.createSnapshot(CreateSnapshotRequest.builder()
-                .volumeId(volumeId)
-                .description("Laminar migration snapshot for operation " + unit.getOperationId())
+                .volumeId(source.volumeId())
+                .description(exported(unit))
                 .build()).snapshotId();
-        lastSnapshotId = snapshotId;
-        lastSnapshotRegion = sourceRegion;
-        lastSnapshotRole = role;
-
-        Optional<Snapshot> completed = pollUntilTerminal(ec2, snapshotId);
-        if (completed.isEmpty() || completed.get().state() != SnapshotState.COMPLETED) {
-            return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
-                    .failureReason("Snapshot " + snapshotId + " did not complete within " + SNAPSHOT_POLL_TIMEOUT).build();
-        }
+        lastSnapshot = new StartedSnapshot(snapshotId, source.region(), source.role());
+        awaitCompleted(ec2, snapshotId, params.controller());
         return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS)
                 .exportArn(snapshotId)
                 .jobId(Optional.of(snapshotId)).build();
     }
 
-    private WorkUnitResult doImport(WorkUnit unit) {
-        Target dest = targetRegistry.require(unit.getDestConnectionRef());
-        Map<String, String> destConfig = ObjectUtils.defaultIfNull(dest.getConnectionConfig(), Map.of());
-        Region destRegion = Region.of(destConfig.get("region"));
-        String sourceSnapshotId = lastSnapshotId;
-        Region sourceRegion = lastSnapshotRegion;
-        if (StringUtils.isBlank(sourceSnapshotId) || sourceRegion == null) {
-            return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
-                    .failureReason("No source snapshot available to copy. EXPORT must run before IMPORT").build();
-        }
-
-        AwsClientProvider.TenantRole destRole = awsClientProvider.roleFor(dest);
-        Ec2Client destEc2 = awsClientProvider.getDestinationEc2Client(destRegion, destRole);
-        CopySnapshotResponse response = destEc2.copySnapshot(CopySnapshotRequest.builder()
-                .sourceRegion(sourceRegion.id())
-                .sourceSnapshotId(sourceSnapshotId)
-                .description("Laminar migration snapshot copy for operation " + unit.getOperationId())
-                .build());
-        String copiedSnapshotId = response.snapshotId();
-        lastSnapshotId = copiedSnapshotId;
-        lastSnapshotRegion = destRegion;
-        lastSnapshotRole = destRole;
-
-        Optional<Snapshot> completed = pollUntilTerminal(destEc2, copiedSnapshotId);
-        if (completed.isEmpty() || completed.get().state() != SnapshotState.COMPLETED) {
-            return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED)
-                    .failureReason("Snapshot copy " + copiedSnapshotId + " did not complete within " + SNAPSHOT_POLL_TIMEOUT).build();
-        }
+    private WorkUnitResult doImport(WorkUnit unit, DispatchParams params) {
+        Side source = side(unit.getSourceConnectionRef());
+        Side dest = side(unit.getDestConnectionRef());
+        Snapshot snapshot = findSnapshot(awsClientProvider.getSourceEc2Client(source.region(), source.role()), exported(unit), source);
+        Ec2Client destEc2 = awsClientProvider.getDestinationEc2Client(dest.region(), dest.role());
+        String copiedSnapshotId = destEc2.copySnapshot(CopySnapshotRequest.builder()
+                .sourceRegion(source.region().id())
+                .sourceSnapshotId(snapshot.snapshotId())
+                .description(imported(unit))
+                .build()).snapshotId();
+        lastSnapshot = new StartedSnapshot(copiedSnapshotId, dest.region(), dest.role());
+        awaitCompleted(destEc2, copiedSnapshotId, params.controller());
         return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS)
                 .jobId(Optional.of(copiedSnapshotId)).build();
     }
 
     private WorkUnitResult doValidate(WorkUnit unit) {
-        Target source = targetRegistry.require(unit.getSourceConnectionRef());
-        Target dest = targetRegistry.require(unit.getDestConnectionRef());
-        Map<String, String> sourceConfig = ObjectUtils.defaultIfNull(source.getConnectionConfig(), Map.of());
-        Map<String, String> destConfig = ObjectUtils.defaultIfNull(dest.getConnectionConfig(), Map.of());
-
-        long sourceSize = latestSnapshotVolumeSize(Region.of(sourceConfig.get("region")), awsClientProvider.roleFor(source))
-                .orElse(-1L);
-        long destSize = lastSnapshotId != null && lastSnapshotRegion != null
-                ? snapshotVolumeSize(awsClientProvider.getDestinationEc2Client(lastSnapshotRegion, awsClientProvider.roleFor(dest)), lastSnapshotId).orElse(-1L)
-                : -1L;
-
+        Side source = side(unit.getSourceConnectionRef());
+        Side dest = side(unit.getDestConnectionRef());
+        long sourceSize = findSnapshot(awsClientProvider.getSourceEc2Client(source.region(), source.role()),
+                exported(unit), source).volumeSize();
+        long destSize = findSnapshot(awsClientProvider.getDestinationEc2Client(dest.region(), dest.role()),
+                imported(unit), dest).volumeSize();
         return WorkUnitResult.builder()
                 .outcome(WorkUnitOutcome.SUCCESS)
                 .validationMismatch(sourceSize != destSize)
                 .sourceCount(sourceSize)
                 .destCount(destSize)
                 .build();
+    }
+
+    private record Side(String volumeId, Region region, AwsClientProvider.TenantRole role) {
+    }
+
+    private Side side(String connectionRef) {
+        Target target = targetRegistry.require(connectionRef);
+        Map<String, String> config = ObjectUtils.defaultIfNull(target.getConnectionConfig(), Map.of());
+        return new Side(config.get("volumeId"), Region.of(config.get("region")), awsClientProvider.roleFor(target));
+    }
+
+    // A snapshot's description is how a later work unit finds the one that belongs to its own operation.
+    private static String exported(WorkUnit unit) {
+        return "Laminar migration snapshot for operation " + unit.getOperationId();
+    }
+
+    private static String imported(WorkUnit unit) {
+        return "Laminar migration snapshot copy for operation " + unit.getOperationId();
+    }
+
+    private static Snapshot findSnapshot(Ec2Client ec2, String description, Side side) {
+        return ec2.describeSnapshotsPaginator(request -> request.ownerIds("self")
+                        .filters(Filter.builder().name("description").values(description).build())).snapshots().stream()
+                // EC2 reads * and ? in a filter as wildcards
+                .filter(snapshot -> description.equals(snapshot.description()) && snapshot.state() == SnapshotState.COMPLETED)
+                .max(Comparator.comparing(Snapshot::startTime))
+                .orElseThrow(() -> new IllegalStateException("No finished \"" + description + "\" in " + side.region()));
     }
 
     private WorkUnitResult doRemediate(WorkUnit unit) {
@@ -260,33 +270,31 @@ public class EbsConnector implements LaminarConnector {
                     .failureReason("Unable to parse target size from remediation action: " + unit.getAction()).build();
         }
 
-        Target dest = targetRegistry.require(unit.getDestConnectionRef());
-        Map<String, String> destConfig = ObjectUtils.defaultIfNull(dest.getConnectionConfig(), Map.of());
-        Region destRegion = Region.of(destConfig.get("region"));
-        String volumeId = destConfig.get("volumeId");
-        Ec2Client ec2 = awsClientProvider.getDestinationEc2Client(destRegion, awsClientProvider.roleFor(dest));
-
-        ec2.modifyVolume(ModifyVolumeRequest.builder().volumeId(volumeId).size(newSizeGiB).build());
-        log.info("VOLUME_RESIZE requested {} GiB for volume {} in {}", newSizeGiB, volumeId, destRegion);
+        Side dest = side(unit.getDestConnectionRef());
+        awsClientProvider.getDestinationEc2Client(dest.region(), dest.role())
+                .modifyVolume(ModifyVolumeRequest.builder().volumeId(dest.volumeId()).size(newSizeGiB).build());
+        log.info("VOLUME_RESIZE requested {} GiB for volume {} in {}", newSizeGiB, dest.volumeId(), dest.region());
         return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS).opsCompleted(1).build();
     }
 
-    private Optional<Snapshot> pollUntilTerminal(Ec2Client ec2, String snapshotId) {
-        Instant deadline = Instant.now().plus(SNAPSHOT_POLL_TIMEOUT);
-        while (Instant.now().isBefore(deadline)) {
-            Optional<Snapshot> snapshot = describeSnapshot(ec2, snapshotId);
-            if (snapshot.isPresent()
-                    && (snapshot.get().state() == SnapshotState.COMPLETED || snapshot.get().state() == SnapshotState.ERROR)) {
-                return snapshot;
+    /** Without a time limit: the first snapshot of a large volume takes hours. */
+    private void awaitCompleted(Ec2Client ec2, String snapshotId, RateController controller) {
+        while (true) {
+            Snapshot snapshot = ec2.describeSnapshots(request -> request.snapshotIds(snapshotId)).snapshots().get(0);
+            if (snapshot.state() == SnapshotState.COMPLETED) {
+                return;
+            }
+            Validate.validState(snapshot.state() != SnapshotState.ERROR, "Snapshot %s failed: %s", snapshotId, snapshot.stateMessage());
+            if (controller.cancelled()) {
+                throw new CancellationException("Cancelled. AWS still finishes snapshot " + snapshotId);
             }
             try {
-                Thread.sleep(SNAPSHOT_POLL_INTERVAL.toMillis());
+                Thread.sleep(pollEvery.toMillis());
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                return snapshot;
+                throw new IllegalStateException("Interrupted while waiting for snapshot " + snapshotId, e);
             }
         }
-        return describeSnapshot(ec2, snapshotId);
     }
 
     private Optional<Snapshot> describeSnapshot(Ec2Client ec2, String snapshotId) {
@@ -299,16 +307,4 @@ public class EbsConnector implements LaminarConnector {
             return Optional.empty();
         }
     }
-
-    private Optional<Long> latestSnapshotVolumeSize(Region region, AwsClientProvider.TenantRole role) {
-        if (lastSnapshotId == null || lastSnapshotRegion == null) {
-            return Optional.empty();
-        }
-        return snapshotVolumeSize(awsClientProvider.getSourceEc2Client(region, role), lastSnapshotId);
-    }
-
-    private Optional<Long> snapshotVolumeSize(Ec2Client ec2, String snapshotId) {
-        return describeSnapshot(ec2, snapshotId).map(s -> s.volumeSize().longValue());
-    }
-
 }

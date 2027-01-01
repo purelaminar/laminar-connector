@@ -76,6 +76,9 @@ public class DynamoDBConnector implements LaminarConnector {
 
     private static final int BATCH_WRITE_MAX_ITEMS = 25;
     private static final int MAX_ATTEMPTS_PER_BATCH = 50;
+    private static final Duration JOB_POLL_INTERVAL = Duration.ofSeconds(15);
+    private static final long THROTTLED_SCAN_WAIT_MS = 1_000;
+    private static final int MAX_THROTTLED_SCANS_IN_A_ROW = 120;
 
     private final AwsClientProvider awsClientProvider;
     private final ConnectorRegistry connectorRegistry;
@@ -84,7 +87,7 @@ public class DynamoDBConnector implements LaminarConnector {
 
     @Autowired
     public DynamoDBConnector(AwsClientProvider awsClientProvider, ConnectorRegistry connectorRegistry, TargetRegistry targetRegistry) {
-        this(awsClientProvider, connectorRegistry, targetRegistry, Duration.ofSeconds(15));
+        this(awsClientProvider, connectorRegistry, targetRegistry, JOB_POLL_INTERVAL);
     }
 
     DynamoDBConnector(AwsClientProvider awsClientProvider, ConnectorRegistry connectorRegistry, TargetRegistry targetRegistry,
@@ -394,7 +397,7 @@ public class DynamoDBConnector implements LaminarConnector {
      * copy it read 0 at the destination (or a stale 0 at both ends, passing without checking anything).
      */
     private long itemCount(DynamoDbClient client, String tableName) {
-        return countItems(client, tableName, 1000);
+        return countItems(client, tableName, THROTTLED_SCAN_WAIT_MS);
     }
 
     static long countItems(DynamoDbClient client, String tableName, long throttleSleepMs) {
@@ -407,7 +410,7 @@ public class DynamoDBConnector implements LaminarConnector {
     /** Reads consistently, at twice the read cost, or an item written moments ago could look missing. */
     private static ContentDigest digest(DynamoDbClient client, String tableName) {
         ContentDigest digest = new ContentDigest();
-        scan(client, ScanRequest.builder().tableName(tableName).consistentRead(true).build(), 1000, page -> page.items().forEach(item -> {
+        scan(client, ScanRequest.builder().tableName(tableName).consistentRead(true).build(), THROTTLED_SCAN_WAIT_MS, page -> page.items().forEach(item -> {
             digest.add(canonical(AttributeValue.fromM(item))).endItem();
         }));
         return digest;
@@ -449,7 +452,7 @@ public class DynamoDBConnector implements LaminarConnector {
                 page = client.scan(request.toBuilder().exclusiveStartKey(startKey).build());
             } catch (AwsServiceException e) {
                 // A scan at a few hundred RCU outruns the table; wait and resume from the same page.
-                if (!e.isThrottlingException() || ++throttledInARow > 120) {
+                if (!e.isThrottlingException() || ++throttledInARow > MAX_THROTTLED_SCANS_IN_A_ROW) {
                     throw e;
                 }
                 try {

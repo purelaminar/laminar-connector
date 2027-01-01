@@ -33,6 +33,7 @@ import io.laminarplatform.connector.LaminarConnector;
 import io.laminarplatform.connector.ConnectorRegistry;
 import io.laminarplatform.connector.ConnectorTestHarness;
 import io.laminarplatform.connector.DispatchParams;
+import io.laminarplatform.connector.StagingBucket;
 import io.laminarplatform.connector.TestcontainerConnector;
 import io.laminarplatform.connector.WorkUnitResult;
 import io.laminarplatform.connector.spi.WorkUnitOutcome;
@@ -57,6 +58,9 @@ class BigtableConnectorTest extends ConnectorTestHarness {
     static final BigtableEmulatorContainer BIGTABLE = new BigtableEmulatorContainer(
             DockerImageName.parse("gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators")
                     .asCompatibleSubstituteFor("gcr.io/google.com/cloudsdktool/cloud-sdk"));
+
+    @Container
+    static final StagingBucket BUCKET = new StagingBucket();
 
     private BigtableConnector connector;
     private TargetRegistry targetRegistry;
@@ -91,9 +95,7 @@ class BigtableConnectorTest extends ConnectorTestHarness {
         targetRegistry = new TargetRegistry();
         CredentialResolver<BigtableCredentials> credentialResolver = ref -> new BigtableCredentials(null);
 
-        connector = new BigtableConnector(targetRegistry, credentialResolver,
-                new AwsClientProvider(AnonymousCredentialsProvider.create(), AnonymousCredentialsProvider.create(),
-                "test-staging-bucket", "us-east-1"),
+        connector = new BigtableConnector(targetRegistry, credentialResolver, BUCKET.provider(),
                 new ConnectorRegistry(), new ObjectMapper());
 
         sourceTargetId = registerTarget("bigtable-source", SOURCE_INSTANCE_ID);
@@ -178,6 +180,22 @@ class BigtableConnectorTest extends ConnectorTestHarness {
         WorkUnitResult result = connector.execute(unit, dispatchParams());
         assertThat(result.getItemsDiffering()).isEqualTo(1);
         assertThat(result.getDestCount()).isEqualTo(result.getSourceCount()).isEqualTo(2);
+    }
+
+    @Test
+    void anExportAndImportCopiesEveryCell() throws IOException {
+        createTableIn(SOURCE_INSTANCE_ID, "staged");
+        createTableIn(DEST_INSTANCE_ID, "staged");
+        seedRows(SOURCE_INSTANCE_ID, "staged", 50);
+        WorkUnit unit = validateUnit("staged").toBuilder().checksum(true).build();
+
+        for (WorkUnitType step : List.of(WorkUnitType.EXPORT, WorkUnitType.IMPORT)) {
+            assertThat(connector.execute(unit.toBuilder().type(step).build(), dispatchParams()).getFailureReason()).isNull();
+        }
+
+        WorkUnitResult checked = connector.execute(unit, dispatchParams());
+        assertThat(checked.getItemsDiffering()).isZero();
+        assertThat(checked.getDestCount()).isEqualTo(50);
     }
 
     private static void setCell(String instanceId, String row, String value) throws IOException {

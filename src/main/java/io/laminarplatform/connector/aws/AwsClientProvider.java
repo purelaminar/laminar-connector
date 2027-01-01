@@ -40,6 +40,8 @@ import software.amazon.awssdk.services.sts.auth.StsAssumeRoleCredentialsProvider
 @Component
 public class AwsClientProvider {
 
+    private static final int MIN_CONNECTIONS = 50; // the SDK's own default
+
     private final AwsCredentialsProvider sourceCredentials;
     private final AwsCredentialsProvider destinationCredentials;
     private final String stagingBucket;
@@ -177,7 +179,7 @@ public class AwsClientProvider {
         return destinationNoRetryDynamoDbClients.computeIfAbsent(new Key(region, role),
                 k -> dynamoDb(region, credentials(destinationCredentials, k))
                 .overrideConfiguration(c -> c.retryPolicy(RetryPolicy.none()))
-                .httpClientBuilder(ApacheHttpClient.builder().maxConnections(Math.max(50, maxConnections)))
+                .httpClientBuilder(ApacheHttpClient.builder().maxConnections(Math.max(MIN_CONNECTIONS, maxConnections)))
                 .build());
     }
 

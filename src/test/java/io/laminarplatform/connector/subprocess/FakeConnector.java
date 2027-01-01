@@ -1,5 +1,8 @@
 package io.laminarplatform.connector.subprocess;
 
+import java.io.FileDescriptor;
+import java.io.FileOutputStream;
+import java.io.IOException;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -64,6 +67,17 @@ public class FakeConnector implements LaminarConnector {
                     throw new IllegalStateException(e);
                 }
                 yield said("still here");
+            }
+            case "endless message" -> {
+                byte[] noise = new byte[1 << 16];
+                Arrays.fill(noise, (byte) 'a');
+                try (FileOutputStream toHost = new FileOutputStream(FileDescriptor.out)) {
+                    while (true) {
+                        toHost.write(noise);
+                    }
+                } catch (IOException e) {
+                    throw new IllegalStateException(e);
+                }
             }
             case "hang" -> hang();
             case "hang after a batch" -> {

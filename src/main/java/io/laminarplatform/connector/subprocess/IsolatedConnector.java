@@ -5,6 +5,7 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.io.Reader;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
@@ -91,6 +92,8 @@ public final class IsolatedConnector implements LaminarConnector {
     /** A sandboxed process has its own copy of the jar, in the directory it is started in. */
     private static final String OWN_JAR = "connector.jar";
     private static final int EXIT_TIMEOUT_SECONDS = 5;
+    /** Far above any real message. Without a limit, a hostile connector could fill this process's memory with one. */
+    private static final int MAX_MESSAGE_CHARS = 1 << 20;
     private static final int OUT_OF_MEMORY = 3; // what -XX:+ExitOnOutOfMemoryError exits with
     private static final String BOOT_LAUNCHER = "org.springframework.boot.loader.launch.PropertiesLauncher";
 
@@ -208,7 +211,7 @@ public final class IsolatedConnector implements LaminarConnector {
                 throw new IOException(ended(process), e); // it is gone, so its exit code says more
             }
             int concurrency = controller == null ? 0 : start.params().controller().concurrency();
-            for (String line = events.readLine(); line != null; line = events.readLine()) {
+            for (String line = readLine(events); line != null; line = readLine(events)) {
                 Event event = Messages.JSON.readValue(line, Event.class);
                 if (event.result() != null || event.capabilities() != null || event.error() != null) {
                     return event;
@@ -284,6 +287,21 @@ public final class IsolatedConnector implements LaminarConnector {
             Sandbox.delete(directory);
             throw e;
         }
+    }
+
+    /** The next line, or null at the end. */
+    private static String readLine(Reader events) throws IOException {
+        StringBuilder line = new StringBuilder();
+        for (int c = events.read(); c != '\n'; c = events.read()) {
+            if (c < 0) {
+                return null; // a line cut short by the end is no message
+            }
+            if (line.length() == MAX_MESSAGE_CHARS) {
+                throw new IOException("The connector sent a message of more than " + MAX_MESSAGE_CHARS + " characters and was stopped");
+            }
+            line.append((char) c);
+        }
+        return line.toString();
     }
 
     private static void report(Event event, DispatchParams params) {

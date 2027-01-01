@@ -99,6 +99,13 @@ class IsolatedConnectorTest {
     }
 
     @Test
+    @Timeout(20)
+    void aMessageWithoutEndIsRefusedBeforeItFillsTheMemory() {
+        assertThat(run("endless message").getFailureReason()).contains("more than 1048576 characters");
+        assertThat(run("targets").getOutcome()).isEqualTo(WorkUnitOutcome.SUCCESS);
+    }
+
+    @Test
     void theHostSteersACopyAndHearsItsProgress() {
         List<String> heard = new ArrayList<>();
         RateController controller = new RateController() {

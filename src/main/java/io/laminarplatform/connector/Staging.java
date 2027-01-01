@@ -11,8 +11,11 @@ import java.io.SequenceInputStream;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Enumeration;
+import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Optional;
+import java.util.concurrent.CancellationException;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 
@@ -44,7 +47,7 @@ public record Staging(S3Client s3, String bucket, String prefix) {
             table.writeTo(out);
             gzip.finish();
             return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS).bytesTransferred(upload.complete())
-                    .exportArn("s3://" + bucket + "/" + key).build();
+                    .jobId(Optional.of(key)).exportArn("s3://" + bucket + "/" + key).build();
         } catch (IOException e) {
             throw new IllegalStateException("Writing the export failed: " + e.getMessage(), e);
         }
@@ -72,6 +75,60 @@ public record Staging(S3Client s3, String bucket, String prefix) {
                 return s3.getObjectAsBytes(b -> b.bucket(bucket).key(key).range(range)).asInputStream();
             }
         }), 1 << 16));
+    }
+
+    @FunctionalInterface
+    public interface ToBytes<T> {
+        byte[] apply(T item) throws IOException;
+    }
+
+    /** An export that is one value per item, then a null. Stops when the controller is cancelled. */
+    public <T> WorkUnitResult exportValues(WorkUnit unit, Iterator<T> items, ToBytes<T> toBytes, RateController controller) {
+        try {
+            return export(unit, out -> {
+                while (items.hasNext()) {
+                    requireNotCancelled(controller);
+                    writeValue(out, toBytes.apply(items.next()));
+                }
+                writeValue(out, null);
+            });
+        } catch (SQLException e) {
+            throw new IllegalStateException(e); // nothing here uses SQL
+        }
+    }
+
+    /** What exportValues wrote, read as it is asked for. Stops when the controller is cancelled. */
+    public static Iterator<byte[]> values(DataInputStream export, RateController controller) throws IOException {
+        byte[] first = readValue(export);
+        return new Iterator<>() {
+            private byte[] next = first;
+
+            @Override
+            public boolean hasNext() {
+                return next != null;
+            }
+
+            @Override
+            public byte[] next() {
+                if (next == null) {
+                    throw new NoSuchElementException();
+                }
+                requireNotCancelled(controller);
+                byte[] value = next;
+                try {
+                    next = readValue(export);
+                } catch (IOException e) {
+                    throw new IllegalStateException("Reading the export failed: " + e, e);
+                }
+                return value;
+            }
+        };
+    }
+
+    private static void requireNotCancelled(RateController controller) {
+        if (controller.cancelled()) {
+            throw new CancellationException("Cancelled");
+        }
     }
 
     /** Null is written as a length of -1. */

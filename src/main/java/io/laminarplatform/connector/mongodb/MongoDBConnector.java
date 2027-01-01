@@ -5,17 +5,14 @@ import java.io.IOException;
 import java.net.URLEncoder;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.sql.SQLException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.CancellationException;
 
 import com.mongodb.MongoBulkWriteException;
 import com.mongodb.MongoException;
@@ -74,6 +71,7 @@ public class MongoDBConnector implements LaminarConnector {
     // Small batches: a rate-limited MongoDB API rejects a whole insert, so a smaller batch wastes
     // less work per rejection and gives the controller finer steps (the same 25 as DynamoDB).
     private static final int COPY_BATCH_DOCS = 25;
+    private static final int READ_BATCH_DOCS = 1_000;
     private static final int MAX_ATTEMPTS_PER_BATCH = 50;
     /** The rate-limit error of MongoDB-API services such as Azure Cosmos DB (RequestRateTooLarge). */
     static final int RATE_LIMITED = 16500;
@@ -185,21 +183,12 @@ public class MongoDBConnector implements LaminarConnector {
     }
 
     /** Writes each document's own BSON after its length, then a null. Indexes and collection options are not included. */
-    private WorkUnitResult doExport(WorkUnit unit, DispatchParams params) throws SQLException {
-        RateController controller = params.controller();
+    private WorkUnitResult doExport(WorkUnit unit, DispatchParams params) {
         MongoDBConnectionConfig source = resolveConfig(unit.getSourceConnectionRef());
-        return staging().export(unit, out -> {
-            try (MongoClient client = connect(source);
-                    MongoCursor<RawBsonDocument> documents = documents(client, source, unit.getTableName())) {
-                while (documents.hasNext()) {
-                    if (controller.cancelled()) {
-                        throw new CancellationException("Cancelled");
-                    }
-                    Staging.writeValue(out, bytes(documents.next()));
-                }
-                Staging.writeValue(out, null);
-            }
-        });
+        try (MongoClient client = connect(source);
+                MongoCursor<RawBsonDocument> documents = documents(client, source, unit.getTableName())) {
+            return staging().exportValues(unit, documents, MongoDBConnector::bytes, params.controller());
+        }
     }
 
     private WorkUnitResult doImport(WorkUnit unit, DispatchParams params) {
@@ -207,26 +196,16 @@ public class MongoDBConnector implements LaminarConnector {
         try (DataInputStream export = staging().open(unit); MongoClient client = connect(dest)) {
             MongoCollection<RawBsonDocument> target = client.getDatabase(dest.getDatabase())
                     .getCollection(unit.getTableName(), RawBsonDocument.class);
+            Iterator<byte[]> values = Staging.values(export, params.controller());
             Iterator<RawBsonDocument> documents = new Iterator<>() {
-                private byte[] next = Staging.readValue(export);
-
                 @Override
                 public boolean hasNext() {
-                    return next != null;
+                    return values.hasNext();
                 }
 
                 @Override
                 public RawBsonDocument next() {
-                    if (next == null) {
-                        throw new NoSuchElementException();
-                    }
-                    RawBsonDocument document = new RawBsonDocument(next);
-                    try {
-                        next = Staging.readValue(export);
-                    } catch (IOException e) {
-                        throw new IllegalStateException("Reading the export failed: " + e, e);
-                    }
-                    return document;
+                    return new RawBsonDocument(values.next());
                 }
             };
             return AdaptiveBatchPump.run(documents, COPY_BATCH_DOCS, batch -> insertBatch(target, batch),
@@ -251,7 +230,7 @@ public class MongoDBConnector implements LaminarConnector {
                 case COPY -> doCopy(unit, params);
                 default -> WorkUnitResult.unsupported(CONNECTOR_TYPE, unit);
             };
-        } catch (RuntimeException | SQLException e) {
+        } catch (RuntimeException e) {
             log.error("{} work unit failed for collection {} (operation {}): {}",
                     unit.getType(), unit.getTableName(), unit.getOperationId(), e.getMessage());
             return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED).failureReason(e.getMessage()).build();
@@ -302,7 +281,7 @@ public class MongoDBConnector implements LaminarConnector {
 
     private static MongoCursor<RawBsonDocument> documents(MongoClient client, MongoDBConnectionConfig config, String collection) {
         return client.getDatabase(config.getDatabase()).getCollection(collection, RawBsonDocument.class).find()
-                .batchSize(1_000).iterator();
+                .batchSize(READ_BATCH_DOCS).iterator();
     }
 
     private static byte[] bytes(RawBsonDocument document) {
@@ -354,7 +333,7 @@ public class MongoDBConnector implements LaminarConnector {
             AdaptiveBatchPump.Result result;
             Bson filter = params.getResumeAfter() == null ? new Document() : resumeFilter(params.getResumeAfter());
             try (MongoCursor<Document> docs = sourceDb.getCollection(collection).find(filter)
-                    .sort(Sorts.ascending("_id")).batchSize(1_000).iterator()) {
+                    .sort(Sorts.ascending("_id")).batchSize(READ_BATCH_DOCS).iterator()) {
                 result = AdaptiveBatchPump.run(docs, COPY_BATCH_DOCS, batch -> insertBatch(target, batch),
                         controller, MAX_ATTEMPTS_PER_BATCH, MongoDBConnector::cursorOf, params.getCursorListener());
             }

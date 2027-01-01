@@ -31,8 +31,9 @@ An operation a connector doesn't support returns `WorkUnitOutcome.FAILED` with a
 
 Exports go through an S3 bucket you configure with `laminar.aws.staging-bucket` and `laminar.aws.staging-region`. Without one, the connectors that can also copy directly offer only that.
 
-- **PostgreSQL, MySQL, MongoDB:** `<engine>/<operationId>/<table>.gz` holds the table's values, written and read through the driver. It never contains commands, so importing one cannot run anything. It appears only once the export is complete, up to 160 GB compressed. Definitions such as indexes are not included.
+- **PostgreSQL, MySQL, MongoDB, Bigtable, Cosmos DB:** `<engine>/<operationId>/<table>.gz` holds the table's values, written and read through the driver. It never contains commands, so importing one cannot run anything. It appears only once the export is complete, up to 160 GB compressed. Definitions such as indexes are not included.
 - **DynamoDB:** AWS's own export and import; each work unit ends when AWS has finished. The source needs point-in-time recovery, and the destination table must not exist: the import creates it, with the same key and global indexes. A table with local indexes is refused. The targets' roles need access to `dynamodb/<tenant id>/*` in the bucket. Tested against a mocked AWS only.
+- **EBS:** a snapshot per operation, copied to the destination's region. An import or validation looks up its own operation's snapshot by description. Each work unit ends when AWS has finished, however long that takes, or when it is cancelled. Tested against a mocked AWS only.
 - Importing PostgreSQL, MySQL or MongoDB data twice skips rows whose key is already there.
 - Nothing deletes the files. They hold your data, so give the bucket a lifecycle rule, and let only this service and those roles write to it.
 
@@ -267,7 +268,7 @@ To test against real infrastructure, extend `ConnectorTestHarness` (in the test 
 
 ## Contributing
 
-Issues and pull requests are welcome. Before opening a PR, run `./gradlew build`. The build compiles with `-Xlint:all -Werror`, so warnings fail it.
+Issues and pull requests are welcome. Before opening a PR, run `./gradlew build`. The build compiles with `-Xlint:all -Werror`, so warnings fail it. It also refuses a time limit, size or thread count typed straight into a call: make it a setting if whoever runs the connector may need another value, otherwise a named constant.
 
 ## License
 

@@ -71,6 +71,7 @@ public final class AdaptiveBatchPump<T> {
     }
 
     private static final long MAX_BACKOFF_MS = 1_000;
+    private static final long LIMIT_CHECK_MS = 10;
     /** A copy fails on throttling only after no item anywhere has been accepted for this long. */
     static final long DEFAULT_STALL_NANOS = TimeUnit.MINUTES.toNanos(2);
 
@@ -315,7 +316,7 @@ public final class AdaptiveBatchPump<T> {
                     break;
                 }
                 // Timed wait: the limit can rise without any write finishing.
-                gate.wait(10);
+                gate.wait(LIMIT_CHECK_MS);
             }
             inFlight++;
         }

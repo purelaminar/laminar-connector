@@ -13,6 +13,12 @@ allprojects {
     }
 
     plugins.withType(JavaPlugin) {
+        pluginManager.apply('checkstyle')
+        checkstyle {
+            toolVersion = '12.3.1' // the last line that runs on Java 17
+            configDirectory = rootProject.file('config/checkstyle')
+            sourceSets = [project.sourceSets.main] // tests pick their own short limits
+        }
         java {
             sourceCompatibility = JavaVersion.VERSION_17
             targetCompatibility = JavaVersion.VERSION_17

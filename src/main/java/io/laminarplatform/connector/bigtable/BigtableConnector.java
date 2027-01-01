@@ -1,17 +1,14 @@
 package io.laminarplatform.connector.bigtable;
 
-import java.io.BufferedReader;
-import java.io.BufferedWriter;
 import java.io.ByteArrayInputStream;
+import java.io.DataInputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -35,6 +32,7 @@ import io.laminarplatform.connector.DispatchParams;
 import io.laminarplatform.connector.HealthStatus;
 import io.laminarplatform.connector.LaminarConnector;
 import io.laminarplatform.connector.ProbeShape;
+import io.laminarplatform.connector.Staging;
 import io.laminarplatform.connector.WorkUnitResult;
 import io.laminarplatform.connector.aws.AwsClientProvider;
 import io.laminarplatform.connector.spi.Target;
@@ -48,10 +46,6 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.ObjectUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.stereotype.Component;
-import software.amazon.awssdk.core.sync.RequestBody;
-import software.amazon.awssdk.services.s3.S3Client;
-import software.amazon.awssdk.services.s3.model.GetObjectRequest;
-import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 
 @Slf4j
 @Component
@@ -59,7 +53,6 @@ import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 public class BigtableConnector implements LaminarConnector {
 
     public static final String CONNECTOR_TYPE = "GCP_BIGTABLE";
-    private static final String S3_KEY_PREFIX = "bigtable/";
 
     private final TargetRegistry targetRegistry;
     private final CredentialResolver<BigtableCredentials> credentialResolver;
@@ -111,8 +104,8 @@ public class BigtableConnector implements LaminarConnector {
     public WorkUnitResult execute(WorkUnit unit, DispatchParams params) {
         try {
             return switch (unit.getType()) {
-                case EXPORT -> doExport(unit);
-                case IMPORT -> doImport(unit);
+                case EXPORT -> doExport(unit, params);
+                case IMPORT -> doImport(unit, params);
                 case VALIDATE -> doValidate(unit);
                 default -> WorkUnitResult.unsupported(CONNECTOR_TYPE, unit);
             };
@@ -137,60 +130,26 @@ public class BigtableConnector implements LaminarConnector {
         return digest;
     }
 
-    private WorkUnitResult doExport(WorkUnit unit) throws IOException {
-        BigtableConnectionConfig config = resolveConfig(unit.getSourceConnectionRef());
-        String tableId = unit.getTableName();
-        Path dumpFile = Files.createTempFile("laminar-bigtable-export-", ".jsonl");
-        long rowCount = 0;
-        try (BigtableDataClient client = connect(config);
-                BufferedWriter writer = Files.newBufferedWriter(dumpFile, StandardCharsets.UTF_8)) {
-            for (Row row : client.readRows(Query.create(TableId.of(tableId)))) {
-                writer.write(objectMapper.writeValueAsString(toRecord(row)));
-                writer.newLine();
-                rowCount++;
-            }
+    private WorkUnitResult doExport(WorkUnit unit, DispatchParams params) {
+        try (BigtableDataClient client = connect(resolveConfig(unit.getSourceConnectionRef()))) {
+            return staging().exportValues(unit, client.readRows(Query.create(TableId.of(unit.getTableName()))).iterator(),
+                    row -> objectMapper.writeValueAsBytes(toRecord(row)), params.controller());
         }
-
-        S3Client s3 = awsClientProvider.getStagingS3Client();
-        String key = s3Key(unit);
-        long bytes = Files.size(dumpFile);
-        s3.putObject(PutObjectRequest.builder().bucket(awsClientProvider.getStagingBucket()).key(key).build(),
-                RequestBody.fromFile(dumpFile));
-        Files.deleteIfExists(dumpFile);
-
-        return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS)
-                .exportArn("s3://" + awsClientProvider.getStagingBucket() + "/" + key)
-                .opsCompleted((int) rowCount)
-                .jobId(Optional.of(key))
-                .bytesTransferred(bytes)
-                .build();
     }
 
-    private WorkUnitResult doImport(WorkUnit unit) throws IOException {
-        BigtableConnectionConfig config = resolveConfig(unit.getDestConnectionRef());
-        String tableId = unit.getTableName();
-        Path stagingFile = Files.createTempFile("laminar-bigtable-import-", ".jsonl");
-        Files.delete(stagingFile); // getObject refuses to overwrite a file
-
-        S3Client s3 = awsClientProvider.getStagingS3Client();
-        s3.getObject(GetObjectRequest.builder().bucket(awsClientProvider.getStagingBucket()).key(s3Key(unit)).build(),
-                stagingFile);
-
-        long rowCount = 0;
-        try (BigtableDataClient client = connect(config);
-                BufferedReader reader = Files.newBufferedReader(stagingFile, StandardCharsets.UTF_8)) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                if (StringUtils.isBlank(line)) {
-                    continue;
-                }
-                client.mutateRow(fromRecord(tableId, objectMapper.readValue(line, RowRecord.class)));
-                rowCount++;
+    private WorkUnitResult doImport(WorkUnit unit, DispatchParams params) throws IOException {
+        try (DataInputStream export = staging().open(unit);
+                BigtableDataClient client = connect(resolveConfig(unit.getDestConnectionRef()))) {
+            long rowCount = 0;
+            for (Iterator<byte[]> rows = Staging.values(export, params.controller()); rows.hasNext(); rowCount++) {
+                client.mutateRow(fromRecord(unit.getTableName(), objectMapper.readValue(rows.next(), RowRecord.class)));
             }
-        } finally {
-            Files.deleteIfExists(stagingFile);
+            return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS).opsCompleted((int) rowCount).build();
         }
-        return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS).opsCompleted((int) rowCount).build();
+    }
+
+    private Staging staging() {
+        return new Staging(awsClientProvider.getStagingS3Client(), awsClientProvider.getStagingBucket(), "bigtable");
     }
 
     private WorkUnitResult doValidate(WorkUnit unit) {
@@ -286,9 +245,5 @@ public class BigtableConnector implements LaminarConnector {
                 .emulatorHost(config.get("emulatorHost"))
                 .emulatorPort(StringUtils.isNotBlank(emulatorPortValue) ? Integer.parseInt(emulatorPortValue) : 0)
                 .build();
-    }
-
-    private String s3Key(WorkUnit unit) {
-        return S3_KEY_PREFIX + unit.getOperationId() + "/" + unit.getTableName() + ".jsonl";
     }
 }
