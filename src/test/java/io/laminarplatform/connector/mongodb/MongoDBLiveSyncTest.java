@@ -10,6 +10,7 @@ import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
@@ -20,6 +21,7 @@ import java.util.stream.IntStream;
 
 import org.apache.commons.lang3.StringUtils;
 import org.awaitility.Awaitility;
+import org.bson.BsonDocument;
 import org.bson.Document;
 import org.bson.types.Binary;
 import org.bson.types.Decimal128;
@@ -34,8 +36,12 @@ import org.testcontainers.containers.wait.strategy.Wait;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
+import com.mongodb.MongoBulkWriteException;
 import com.mongodb.MongoException;
 import com.mongodb.MongoNamespace;
+import com.mongodb.ServerAddress;
+import com.mongodb.bulk.BulkWriteError;
+import com.mongodb.bulk.BulkWriteResult;
 import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
@@ -237,6 +243,17 @@ class MongoDBLiveSyncTest {
     private static Object handle(MongoCollection<Document> items, ClientSession session, int id) {
         Document item = items.find(session, Filters.eq("_id", id)).first();
         return item == null ? null : item.get("handle");
+    }
+
+    @Test
+    void aBulkWriteThatAnElectionInterruptedIsTriedAgain() {
+        assertThat(MongoDBLiveSync.passing(bulkError(11602))).isTrue();
+        assertThat(MongoDBLiveSync.passing(bulkError(121))).as("a document that fails validation").isFalse();
+    }
+
+    private static MongoBulkWriteException bulkError(int code) {
+        return new MongoBulkWriteException(BulkWriteResult.unacknowledged(), List.of(new BulkWriteError(code, "no", new BsonDocument(), 0)), null,
+                new ServerAddress(), Set.of());
     }
 
     @Test
