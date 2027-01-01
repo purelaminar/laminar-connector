@@ -16,12 +16,17 @@ import io.laminarplatform.connector.CapabilityManifest;
 import io.laminarplatform.connector.CapabilitySet;
 import io.laminarplatform.connector.ConnectorRegistry;
 import io.laminarplatform.connector.CredentialResolver;
+import io.laminarplatform.connector.DispatchParams;
 import io.laminarplatform.connector.JdbcConnector;
 import io.laminarplatform.connector.JdbcCopy;
 import io.laminarplatform.connector.ProbeShape;
+import io.laminarplatform.connector.WorkUnitResult;
 import io.laminarplatform.connector.spi.MigrationMode;
 import io.laminarplatform.connector.spi.Target;
 import io.laminarplatform.connector.spi.TargetRegistry;
+import io.laminarplatform.connector.spi.WorkUnit;
+import io.laminarplatform.connector.spi.WorkUnitOutcome;
+import io.laminarplatform.connector.spi.WorkUnitType;
 import io.laminarplatform.connector.subprocess.ConnectorOp;
 import org.apache.commons.lang3.ObjectUtils;
 import org.apache.commons.lang3.StringUtils;
@@ -60,7 +65,7 @@ public class OracleConnector extends JdbcConnector {
         return CapabilitySet.builder()
                 .supportsChecksum(true)
                 .supportsOutOfBandTelemetry(true)
-                .migrationModes(List.of(MigrationMode.ITEM_COPY))
+                .migrationModes(List.of(MigrationMode.ITEM_COPY, MigrationMode.LIVE_SYNC))
                 .supportedProbeShapes(List.of(ProbeShape.READ_PROBE))
                 .maxConcurrentOps(15)
                 .build();
@@ -73,6 +78,28 @@ public class OracleConnector extends JdbcConnector {
     @Override
     public CapabilityManifest capabilityManifest() {
         return MANIFEST;
+    }
+
+    private static final WorkUnitResult SYNCED = WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS).build();
+
+    @Override
+    protected WorkUnitResult run(WorkUnit unit, DispatchParams params) throws SQLException {
+        return switch (unit.getType()) {
+            case SYNC_START -> {
+                params.getCursorListener().advanced(liveSync(unit).start(), 0);
+                yield SYNCED;
+            }
+            case SYNC, SYNC_CUTOVER -> {
+                liveSync(unit).follow(params, unit.getType() == WorkUnitType.SYNC_CUTOVER);
+                yield SYNCED;
+            }
+            case SYNC_STOP -> SYNCED; // the source keeps its log for as long as it is set to, sync or not
+            default -> super.run(unit, params);
+        };
+    }
+
+    private OracleLiveSync liveSync(WorkUnit unit) {
+        return new OracleLiveSync(unit.getTableNames(), connectionTo(unit.getSourceConnectionRef()), connectionTo(unit.getDestConnectionRef()));
     }
 
     /** Empty unless this is a Data Guard standby. */
