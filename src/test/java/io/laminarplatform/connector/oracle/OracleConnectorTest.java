@@ -59,12 +59,13 @@ class OracleConnectorTest {
     void copiesEveryTypeOfValueAndCanBeRunAgain() throws Exception {
         for (String user : new String[] {"src", "dst"}) {
             run(user, "CREATE TABLE ORDERS (ID NUMBER PRIMARY KEY, NOTE VARCHAR2(50), WIDE NVARCHAR2(50), PRICE NUMBER(12,4),"
-                    + " DAY DATE, AT TIMESTAMP(6), ATZ TIMESTAMP(6) WITH TIME ZONE, DOC CLOB, RAWDOC BLOB)");
+                    + " DAY DATE, AT TIMESTAMP(6), ATZ TIMESTAMP(6) WITH TIME ZONE, DOC CLOB, RAWDOC BLOB,"
+                    + " RATIO BINARY_DOUBLE, RATIO4 BINARY_FLOAT)");
         }
-        run("src", "INSERT INTO ORDERS (ID, NOTE, WIDE, PRICE, DAY, AT, ATZ) SELECT LEVEL, 'note ' || LEVEL, UNISTR('\\4F60\\597D'),"
+        run("src", "INSERT INTO ORDERS (ID, NOTE, WIDE, PRICE, DAY, AT, ATZ, RATIO, RATIO4) SELECT LEVEL, 'note ' || LEVEL, UNISTR('\\4F60\\597D'),"
                 + " LEVEL / 8, DATE '2026-01-02' + LEVEL / 24, TIMESTAMP '2026-01-02 03:04:05.678901',"
-                + " TIMESTAMP '2026-01-02 03:04:05.678901 +05:30' FROM DUAL CONNECT BY LEVEL <= 1000");
-        run("src", "INSERT INTO ORDERS (ID) VALUES (1001)");
+                + " TIMESTAMP '2026-01-02 03:04:05.678901 +05:30', LEVEL / 3, LEVEL / 3 FROM DUAL CONNECT BY LEVEL <= 1000");
+        run("src", "INSERT INTO ORDERS (ID, RATIO, RATIO4) VALUES (1001, BINARY_DOUBLE_NAN, BINARY_FLOAT_INFINITY)");
         try (Connection c = open("src")) {
             assertThat(c.getNetworkTimeout()).as("a long query may take as long as it needs").isZero();
         }
@@ -94,7 +95,7 @@ class OracleConnectorTest {
         // Only row 3 differs, until another does.
         assertThat(checksum("ORDERS").getItemsDiffering()).isEqualTo(1);
         run("dst", "UPDATE ORDERS SET NOTE = 'note 3', WIDE = UNISTR('\\4F60\\597D'), PRICE = 3 / 8, DAY = DATE '2026-01-02' + 3 / 24,"
-                + " AT = TIMESTAMP '2026-01-02 03:04:05.678901', ATZ = TIMESTAMP '2026-01-02 03:04:05.678901 +05:30' WHERE ID = 3");
+                + " AT = TIMESTAMP '2026-01-02 03:04:05.678901', ATZ = TIMESTAMP '2026-01-02 03:04:05.678901 +05:30', RATIO = 1, RATIO4 = 1 WHERE ID = 3");
         assertThat(checksum("ORDERS").getItemsDiffering()).isZero();
         run("dst", "UPDATE ORDERS SET RAWDOC = HEXTORAW('00') WHERE ID = 500");
         assertThat(checksum("ORDERS").getItemsDiffering()).isEqualTo(1);

@@ -322,11 +322,14 @@ public final class JdbcCopy {
         }
     }
 
-    private static void bind(PreparedStatement insert, int[] types, Object[] row) throws SQLException {
+    /** types: of the source's columns, from java.sql.Types. */
+    public static void bind(PreparedStatement insert, int[] types, Object[] row) throws SQLException {
         for (int i = 0; i < row.length; i++) {
             boolean national = types[i] == Types.NCHAR || types[i] == Types.NVARCHAR || types[i] == Types.NCLOB;
             if (national && row[i] instanceof String text) {
                 insert.setNString(i + 1, text); // setObject would lose characters outside the database's charset
+            } else if (row[i] instanceof Double || row[i] instanceof Float) {
+                insert.setObject(i + 1, row[i], types[i]); // without the type Oracle gets a NUMBER, which changes the last digits
             } else {
                 insert.setObject(i + 1, row[i]);
             }
@@ -372,6 +375,11 @@ public final class JdbcCopy {
             ready = null;
             return row;
         }
+    }
+
+    /** The rows that are left, each value in a form that bind accepts on another connection. */
+    public static Iterator<Object[]> rows(ResultSet rows) throws SQLException {
+        return new RowIterator(rows, rows.getMetaData());
     }
 
     /** Reads rows on demand; AdaptiveBatchPump already serializes access to its source. */
