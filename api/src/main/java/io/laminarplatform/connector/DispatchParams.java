@@ -18,10 +18,16 @@ public class DispatchParams {
     /** Null means run at the fixed concurrency above; see controller(). */
     RateController rateController;
 
-    /** COPY only: a cursor an earlier copy of the table reported; the copy starts after it. Null copies every item. */
+    /**
+     * COPY: a cursor an earlier copy of the table reported; the copy starts after it. Null copies every item.
+     * SYNC and SYNC_CUTOVER: the last cursor that SYNC_START or one of them reported, or null if none did.
+     */
     String resumeAfter;
 
-    /** COPY only: told as the copy's resume cursor advances. Null when nobody records it. */
+    /**
+     * Told as the resume cursor advances. For a live sync it has to be set: if the source does not remember how far
+     * the sync is, this is the only place that does. Null when nobody records it.
+     */
     AdaptiveBatchPump.CursorListener cursorListener;
 
     /** SYNC and SYNC_CUTOVER only: told about once a second how far the sync is. Null when nobody reads it. */
