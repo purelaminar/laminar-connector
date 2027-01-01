@@ -39,9 +39,11 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import com.mongodb.MongoBulkWriteException;
 import com.mongodb.MongoException;
 import com.mongodb.MongoNamespace;
+import com.mongodb.MongoWriteConcernException;
 import com.mongodb.ServerAddress;
 import com.mongodb.bulk.BulkWriteError;
 import com.mongodb.bulk.BulkWriteResult;
+import com.mongodb.bulk.WriteConcernError;
 import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
@@ -246,8 +248,10 @@ class MongoDBLiveSyncTest {
     }
 
     @Test
-    void aBulkWriteThatAnElectionInterruptedIsTriedAgain() {
+    void aWriteThatAnElectionInterruptedIsTriedAgain() {
         assertThat(MongoDBLiveSync.passing(bulkError(11602))).isTrue();
+        assertThat(MongoDBLiveSync.passing(new MongoWriteConcernException(new WriteConcernError(11602, "InterruptedDueToReplStateChange",
+                "operation was interrupted", new BsonDocument()), new ServerAddress()))).as("a single one").isTrue();
         assertThat(MongoDBLiveSync.passing(bulkError(121))).as("a document that fails validation").isFalse();
     }
 

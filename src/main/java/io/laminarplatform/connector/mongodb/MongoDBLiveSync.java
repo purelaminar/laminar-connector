@@ -281,8 +281,9 @@ final class MongoDBLiveSync {
     }
 
     static boolean passing(MongoException e) {
-        // The driver does not recognize an election that is reported for each document of a bulk write.
-        if (e instanceof MongoBulkWriteException bulk && (bulk.getWriteErrors().stream().anyMatch(error -> STEPPED_DOWN.contains(error.getCode()))
+        // The driver does not recognize an election that is reported for a write, and not for the whole command.
+        if (STEPPED_DOWN.contains(e.getCode()) || e instanceof MongoBulkWriteException bulk
+                && (bulk.getWriteErrors().stream().anyMatch(error -> STEPPED_DOWN.contains(error.getCode()))
                 || bulk.getWriteConcernError() != null && STEPPED_DOWN.contains(bulk.getWriteConcernError().getCode()))) {
             return true;
         }
