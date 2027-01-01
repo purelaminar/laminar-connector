@@ -2,6 +2,7 @@ package io.laminarplatform.connector.redis;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.util.List;
 import java.util.Map;
 import java.util.stream.IntStream;
 
@@ -127,6 +128,24 @@ class RedisConnectorTest {
 
     private static Long differing() {
         return connector.execute(unit(WorkUnitType.VALIDATE, "src", "*").toBuilder().checksum(true).build(), null).getItemsDiffering();
+    }
+
+    @Test
+    void keysThatExpireWhileTheyAreCountedAreNotMissing() {
+        source.mset(Map.of("a", "1", "b", "1"));
+        source.setex("lost", 500, "1");
+        source.psetex("nearly expired", 1_900, "1"); // and already gone on the other side
+        dest.set("a", "1");
+        dest.setex("lost", 500, "1");
+
+        WorkUnitResult counts = connector.execute(unit(WorkUnitType.VALIDATE, "src", "*"), null);
+        assertThat(List.of(counts.getSourceCount(), counts.getDestCount())).containsExactly(3L, 2L); // b is missing
+        dest.set("b", "1");
+        source.psetex("nearly expired", 1_900, "1");
+        assertThat(connector.execute(unit(WorkUnitType.VALIDATE, "src", "*"), null).isValidationMismatch()).isFalse();
+        dest.del("lost");
+        source.psetex("nearly expired", 1_900, "1");
+        assertThat(connector.execute(unit(WorkUnitType.VALIDATE, "src", "*"), null).isValidationMismatch()).isTrue();
     }
 
     @Test

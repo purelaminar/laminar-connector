@@ -17,8 +17,7 @@ Amazon DynamoDB, Amazon S3, Amazon EBS, PostgreSQL, MySQL, Oracle, MongoDB, Cass
 | Engine | Moves data by |
 |---|---|
 | PostgreSQL, MySQL, MongoDB, DynamoDB | Direct copy, export and import, or live sync |
-| Oracle, Cassandra | Direct copy or live sync |
-| Redis | Direct copy |
+| Oracle, Cassandra, Redis | Direct copy or live sync |
 | S3, EBS, Bigtable, Cosmos DB | Export and import |
 
 - **SQL databases and DynamoDB:** the destination table must already exist. MongoDB creates its collection.
@@ -40,7 +39,7 @@ Exports go through an S3 bucket you configure with `laminar.aws.staging-bucket` 
 
 ### Live sync
 
-PostgreSQL 13, MySQL 8.0 or MongoDB 6.0, or later, Oracle, DynamoDB or Cassandra. The source stays in use while its tables are copied; writes stop only for the cutover. Run these
+PostgreSQL 13, MySQL 8.0, MongoDB 6.0 or Redis 6, or later, Oracle, DynamoDB or Cassandra. The source stays in use while its tables are copied; writes stop only for the cutover. Run these
 work units with the same `operationId`, and `tableNames` set to every table:
 
 1. `SYNC_START` checks both sides and makes the source keep its changes. It waits for transactions open on the source.
@@ -49,7 +48,7 @@ work units with the same `operationId`, and `tableNames` set to every table:
 2. `COPY`, once for each table, with `tableName` as well.
 3. `SYNC` applies the changes until `RateController.cancelled()` is true. It can be stopped or killed, and run again, at any
    time. `DispatchParams.syncListener` is told how many bytes of log it is behind, or for
-   MongoDB, DynamoDB, Oracle and Cassandra how many seconds, and how many bytes the source is keeping.
+   MongoDB, DynamoDB, Oracle, Cassandra and Redis how many seconds, and how many bytes the source is keeping.
 4. Stop the writes, and the `SYNC`. Then `SYNC_CUTOVER` applies what is left and sets the destination's sequences or `AUTO_INCREMENT`. It fails if it
    sees the source still being written to; run it again after stopping the writes. It cannot see a write that comes later.
 5. `VALIDATE` each table, then `SYNC_STOP`.
@@ -150,6 +149,20 @@ tables: the cutover needs at least two passes while writes are stopped. On a lap
 - **Write times and expiry are kept,** except in collections that are not frozen: these get the time of the sync, and do not expire.
 - After a column is added on the source, add it on the destination and the sync goes on. `TRUNCATE` and `DELETE` are followed.
 - Tested with one node of Cassandra 4.1 and 5.0, not with a cluster, Amazon Keyspaces or ScyllaDB.
+
+#### Redis
+
+The source pushes the name of every key that changes, as it does for clients that cache values (`CLIENT TRACKING`), and the key is then copied
+whole. What changed without a connection is not known, so each `SYNC`, lost connection and `SYNC_CUTOVER` starts by comparing all keys.
+
+- **It never has to start over,** however long it was stopped. `SYNC_STOP` has nothing to do, and the bytes kept are always 0.
+- **`tableNames` are key prefixes, or `*` for every key.** None may begin with another.
+- **Source:** Redis 6 or later, with `CLIENT`, `DUMP`, `PTTL`, `SCAN`, `EXISTS`, `INFO` and `PING` allowed.
+- **Destination:** the same version or a later one, without keys for these prefixes. **Nothing else may write to them:** keys that the source
+  does not have are deleted.
+- **Large values that change often are costly:** one new list element copies the whole list.
+- **Expiry is kept.** Keys that only expire do not stop a cutover.
+- Redis Cluster is refused. Tested with Redis 6.2 and 7, not with Valkey or hosted ones such as Amazon ElastiCache.
 
 ## Validation
 
