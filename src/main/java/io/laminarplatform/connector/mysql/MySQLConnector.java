@@ -10,6 +10,7 @@ import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 import io.laminarplatform.connector.CapabilityManifest;
 import io.laminarplatform.connector.CapabilitySet;
@@ -17,12 +18,18 @@ import io.laminarplatform.connector.ConnectorRegistry;
 import io.laminarplatform.connector.CredentialResolver;
 import io.laminarplatform.connector.JdbcConnector;
 import io.laminarplatform.connector.JdbcCopy;
+import io.laminarplatform.connector.DispatchParams;
 import io.laminarplatform.connector.ProbeShape;
 import io.laminarplatform.connector.RemediationAction;
 import io.laminarplatform.connector.ReversibilityTier;
+import io.laminarplatform.connector.WorkUnitResult;
 import io.laminarplatform.connector.aws.AwsClientProvider;
+import io.laminarplatform.connector.spi.MigrationMode;
 import io.laminarplatform.connector.spi.Target;
 import io.laminarplatform.connector.spi.TargetRegistry;
+import io.laminarplatform.connector.spi.WorkUnit;
+import io.laminarplatform.connector.spi.WorkUnitOutcome;
+import io.laminarplatform.connector.spi.WorkUnitType;
 import io.laminarplatform.connector.subprocess.ConnectorOp;
 import org.apache.commons.lang3.ObjectUtils;
 import org.apache.commons.lang3.StringUtils;
@@ -63,7 +70,7 @@ public class MySQLConnector extends JdbcConnector {
         return CapabilitySet.builder()
                 .supportsChecksum(true)
                 .supportsOutOfBandTelemetry(true)
-                .migrationModes(migrationModes())
+                .migrationModes(Stream.concat(migrationModes().stream(), Stream.of(MigrationMode.LIVE_SYNC)).toList())
                 .supportedProbeShapes(List.of(ProbeShape.READ_PROBE))
                 .maxConcurrentOps(30)
                 .supportedRemediationActions(List.of(
@@ -90,6 +97,31 @@ public class MySQLConnector extends JdbcConnector {
             double lagMs = rs.getLong("Seconds_Behind_Master") * 1_000.0;
             return rs.wasNull() ? Optional.empty() : Optional.of(lagMs);
         }
+    }
+
+    private static final WorkUnitResult SYNCED = WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS).build();
+
+    @Override
+    protected WorkUnitResult run(WorkUnit unit, DispatchParams params) throws SQLException {
+        return switch (unit.getType()) {
+            case SYNC_START -> {
+                params.getCursorListener().advanced(liveSync(unit).start(params), 0);
+                yield SYNCED;
+            }
+            case SYNC, SYNC_CUTOVER -> {
+                liveSync(unit).follow(params, unit.getType() == WorkUnitType.SYNC_CUTOVER);
+                yield SYNCED;
+            }
+            case SYNC_STOP -> SYNCED; // the source keeps its log for as long as it is set to, sync or not
+            default -> super.run(unit, params);
+        };
+    }
+
+    private MySQLLiveSync liveSync(WorkUnit unit) {
+        MySQLConnectionConfig config = resolveConfig(unit.getSourceConnectionRef());
+        MySQLCredentials credentials = credentialResolver.resolve(config.getCredentialRef());
+        return new MySQLLiveSync(unit.getTableNames(), connectionTo(unit.getSourceConnectionRef()), connectionTo(unit.getDestConnectionRef()),
+                (tables, file, position) -> new MySQLBinlog(config, credentials, tables, file, position));
     }
 
     @Override

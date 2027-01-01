@@ -16,8 +16,8 @@ Amazon DynamoDB, Amazon S3, Amazon EBS, PostgreSQL, MySQL, Oracle, MongoDB, Cass
 
 | Engine | Moves data by |
 |---|---|
-| PostgreSQL | Direct copy, export and import, or live sync |
-| DynamoDB, MySQL, MongoDB | Direct copy, or export and import |
+| PostgreSQL, MySQL | Direct copy, export and import, or live sync |
+| DynamoDB, MongoDB | Direct copy, or export and import |
 | Oracle, Cassandra, Redis | Direct copy |
 | S3, EBS, Bigtable, Cosmos DB | Export and import |
 
@@ -40,16 +40,22 @@ Exports go through an S3 bucket you configure with `laminar.aws.staging-bucket` 
 
 ### Live sync
 
-PostgreSQL 13 or later only. The source stays in use while its tables are copied; writes stop only for the cutover. Run these
+PostgreSQL 13 or later, and MySQL 8.0 or later. The source stays in use while its tables are copied; writes stop only for the cutover. Run these
 work units with the same `operationId`, and `tableNames` set to every table:
 
 1. `SYNC_START` checks both sides and makes the source keep its changes. It waits for transactions open on the source.
+   MySQL does not remember how far the sync is, so `DispatchParams.cursorListener` is told. Save the latest cursor, and give it
+   back as `resumeAfter` to every later `SYNC` and `SYNC_CUTOVER`, which report newer ones.
 2. `COPY`, once for each table, with `tableName`.
 3. `SYNC` applies the changes until `RateController.cancelled()` is true. It can be stopped or killed, and run again, at any
    time. `DispatchParams.syncListener` is told how many bytes of log it is behind, and how many the source is keeping.
-4. Stop the writes, and the `SYNC`. Then `SYNC_CUTOVER` applies what is left and sets the destination's sequences. It fails if it
+4. Stop the writes, and the `SYNC`. Then `SYNC_CUTOVER` applies what is left and sets the destination's sequences or `AUTO_INCREMENT`. It fails if it
    sees the source still being written to; run it again after stopping the writes. It cannot see a write that comes later.
 5. `VALIDATE` each table, then `SYNC_STOP`.
+
+A lost connection is retried for 10 minutes.
+
+#### PostgreSQL
 
 **Always run `SYNC_STOP`, also for a sync you give up.** Until then the source keeps every change that is not yet applied, which
 can fill its disk. `max_slot_wal_keep_size` on the source limits that; if the limit is reached, the sync has to start over.
@@ -58,7 +64,24 @@ can fill its disk. `max_slot_wal_keep_size` on the source limits that; if the li
 - **Destination:** the same tables, empty, with the same columns and primary keys. Remove or disable triggers and foreign keys until after the cutover.
 - **Refused:** a table with no primary key, or with a generated column outside it.
 - **Not followed:** a change to a table's structure stops the sync with a `failureReason`. Attaching, detaching, dropping or truncating a single partition is not noticed, so avoid it.
-- A lost connection is retried for 10 minutes.
+
+#### MySQL
+
+**The source must keep its binary logs for longer than the copy, or any time the sync is stopped.** See `binlog_expire_logs_seconds`.
+If a log that is still needed is gone, the sync has to start over. `SYNC_STOP` has nothing to do, and the bytes kept are always 0.
+
+- **Source settings:** `log_bin=ON`, `binlog_format=ROW`, `binlog_row_image=FULL`, `binlog_row_value_options` empty,
+  `binlog_transaction_compression=OFF`, `log_slave_updates=ON`, and no `binlog_do_db` or `binlog_ignore_db`. MariaDB is refused.
+- **Source login:** `SELECT` and `LOCK TABLES` on the database, `REPLICATION SLAVE` and `REPLICATION CLIENT`.
+- **Destination:** the same tables, empty, with the same columns, collations and primary keys, and no triggers or foreign keys until
+  after the cutover. The login needs all rights on its database; without `TRIGGER` it cannot see triggers.
+- **Writes wait for a moment** at the start and at the cutover, while the tables are locked for reading. Getting the lock is given
+  up after 3 seconds: the start tries again for 10 minutes, and the cutover fails.
+- **Refused:** a table that has no primary key, is not InnoDB, has a generated or invisible column, or has a foreign key with
+  `CASCADE` or `SET NULL` on the source, because MySQL does not log what those change.
+- **Has to start over:** after a change to a table's structure, a rename, a dropped partition, an XA transaction, a session that
+  writes with other log settings, or a failover to another server. `TRUNCATE TABLE` is followed.
+- Tested with MySQL 8.0 and 8.4, not with hosted ones such as Amazon RDS or Aurora.
 
 ## Validation
 
