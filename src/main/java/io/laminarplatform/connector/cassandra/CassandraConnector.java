@@ -13,6 +13,7 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
@@ -99,6 +100,7 @@ public class CassandraConnector implements LaminarConnector {
     private static final int BATCH_ROWS = 25;
     private static final int PAGE_ROWS = 1_000;
     private static final int MAX_ATTEMPTS_PER_BATCH = 50;
+    private static final WorkUnitResult SYNCED = WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS).build();
 
     private final TargetRegistry targetRegistry;
     private final CredentialResolver<CassandraCredentials> credentialResolver;
@@ -116,7 +118,7 @@ public class CassandraConnector implements LaminarConnector {
         return CapabilitySet.builder()
                 .supportsChecksum(true)
                 .supportsOutOfBandTelemetry(true)
-                .migrationModes(List.of(MigrationMode.ITEM_COPY))
+                .migrationModes(List.of(MigrationMode.ITEM_COPY, MigrationMode.LIVE_SYNC))
                 .supportedProbeShapes(List.of(ProbeShape.READ_PROBE, ProbeShape.WRITE_PROBE))
                 .maxConcurrentOps(10)
                 .supportedRemediationActions(HAS_NODETOOL
@@ -199,11 +201,13 @@ public class CassandraConnector implements LaminarConnector {
                 case VALIDATE -> doValidate(unit);
                 case REMEDIATE -> doRemediate(unit);
                 case COPY -> doCopy(unit, params);
+                case SYNC_START, SYNC, SYNC_CUTOVER -> doSync(unit, params);
+                case SYNC_STOP -> SYNCED; // the source keeps nothing for a sync
                 default -> WorkUnitResult.unsupported(CONNECTOR_TYPE, unit);
             };
         } catch (RuntimeException e) {
             log.error("{} work unit failed for table {} (operation {}): {}",
-                    unit.getType(), unit.getTableName(), unit.getOperationId(), e.getMessage());
+                    unit.getType(), ObjectUtils.defaultIfNull(unit.getTableName(), unit.getTableNames()), unit.getOperationId(), e.getMessage());
             return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED).failureReason(e.getMessage()).build();
         }
     }
@@ -229,12 +233,27 @@ public class CassandraConnector implements LaminarConnector {
         }
     }
 
+    private WorkUnitResult doSync(WorkUnit unit, DispatchParams params) {
+        try (CqlSession source = connect(unit.getSourceConnectionRef()); CqlSession dest = connect(unit.getDestConnectionRef());
+                CassandraLiveSync sync = new CassandraLiveSync(source, dest, unit.getTableNames(), params)) {
+            switch (unit.getType()) {
+                case SYNC_START -> sync.check();
+                case SYNC -> sync.follow();
+                default -> sync.cutOver();
+            }
+            return SYNCED;
+        }
+    }
+
     /** The statements for one table, and how a row maps onto them. */
-    private static final class TableCopy {
+    static final class TableCopy {
 
         /** Values written together: same write time (microseconds) and same remaining TTL (seconds, 0 for none). */
-        private record Stamp(long writeTime, int ttl) {
+        record Stamp(long writeTime, int ttl) {
         }
+
+        /** Times to live are counted from when a value was copied, so they are never quite equal. */
+        private static final int SAME_TTL_SECONDS = 60;
 
         private final TableMetadata table;
         private final List<ColumnMetadata> columns;
@@ -262,19 +281,21 @@ public class CassandraConnector implements LaminarConnector {
         }
 
         ResultSet read(CqlSession source, String resumeAfter) {
+            return read(source, resumeAfter == null ? Long.MIN_VALUE : Long.parseLong(resumeAfter), Long.MAX_VALUE, resumeAfter != null);
+        }
+
+        /** The tokens from and to are included. bounded: false for the older partitioners, whose tokens are not longs. */
+        ResultSet read(CqlSession source, long from, long to, boolean bounded) {
             StringBuilder select = new StringBuilder("SELECT ").append(names(columns)).append(", ").append(token(table));
             new TreeMap<>(stampIndexByColumn).keySet().forEach(i -> {
                 String column = columns.get(i).getName().asCql(false);
                 select.append(", WRITETIME(").append(column).append("), TTL(").append(column).append(')');
             });
             select.append(" FROM ").append(name(table));
-            SimpleStatementBuilder statement;
-            if (resumeAfter == null) {
-                statement = SimpleStatement.builder(select.toString());
-            } else {
-                statement = SimpleStatement.builder(select.append(" WHERE ").append(token(table)).append(" >= ?").toString())
-                        .addPositionalValue(Long.parseLong(resumeAfter));
+            if (bounded) {
+                select.append(" WHERE ").append(token(table)).append(" >= ").append(from).append(" AND ").append(token(table)).append(" <= ").append(to);
             }
+            SimpleStatementBuilder statement = SimpleStatement.builder(select.toString());
             return source.execute(statement.setPageSize(PAGE_ROWS)
                     .setConsistencyLevel(DefaultConsistencyLevel.LOCAL_QUORUM).build());
         }
@@ -305,10 +326,16 @@ public class CassandraConnector implements LaminarConnector {
             return rejected;
         }
 
-        /** One INSERT per distinct stamp. Columns it does not set are left alone, not overwritten with null. */
         private List<CompletionStage<?>> startWrites(Row row) {
+            return startWrites(row, stampsOf(row));
+        }
+
+        /** The columns of a row that are set, by their stamp. The primary key alone if none is. */
+        Map<Stamp, List<Integer>> stampsOf(Row row) {
             Map<Stamp, List<Integer>> columnsByStamp = new HashMap<>();
-            Stamp newest = null;
+            long newest = Long.MIN_VALUE;
+            int longest = 0;
+            boolean expires = true;
             for (Map.Entry<Integer, Integer> entry : stampIndexByColumn.entrySet()) {
                 int at = entry.getValue();
                 if (row.isNull(entry.getKey()) || row.isNull(at)) {
@@ -316,20 +343,79 @@ public class CassandraConnector implements LaminarConnector {
                 }
                 Stamp stamp = new Stamp(row.getLong(at), row.isNull(at + 1) ? 0 : row.getInt(at + 1));
                 columnsByStamp.computeIfAbsent(stamp, s -> new ArrayList<>()).add(entry.getKey());
-                if (newest == null || stamp.writeTime() > newest.writeTime()) {
-                    newest = stamp;
-                }
+                newest = Math.max(newest, stamp.writeTime());
+                longest = Math.max(longest, stamp.ttl());
+                expires &= stamp.ttl() > 0;
             }
-            // shortcut: Cassandra 4 does not report a stamp for collections or bare keys, so they take the row's
-            // newest one, or the start of the copy; read them per element when Cassandra 5 is the minimum.
-            Stamp fallback = newest != null ? newest : new Stamp(startedAtMicros, 0);
-            List<Integer> unstamped = columnsByStamp.computeIfAbsent(fallback, s -> new ArrayList<>());
+            List<Integer> unstamped = new ArrayList<>();
             for (int i = 0; i < columns.size(); i++) {
                 if (!row.isNull(i) && !stampIndexByColumn.containsKey(i) && !table.getPrimaryKey().contains(columns.get(i))) {
                     unstamped.add(i);
                 }
             }
+            // shortcut: Cassandra 4 does not report a stamp for collections or bare keys, so they take the row's newest time, or
+            // the start of the copy, and expire only if all else in the row does; read them per element when Cassandra 5 is the minimum.
+            if (columnsByStamp.isEmpty()) {
+                columnsByStamp.put(new Stamp(startedAtMicros, 0), unstamped);
+            } else if (!unstamped.isEmpty()) {
+                columnsByStamp.computeIfAbsent(new Stamp(newest, expires ? longest : 0), s -> new ArrayList<>()).addAll(unstamped);
+            }
+            return columnsByStamp;
+        }
 
+        /**
+         * The columns to write so that the destination's row becomes the source's. again: an earlier write with the source's times did not
+         * change this row, so use one that is certain to win.
+         */
+        Map<Stamp, List<Integer>> differences(Row from, Row to, long now, boolean again) {
+            Map<Stamp, List<Integer>> columnsByStamp = new HashMap<>();
+            for (int i = 0; i < columns.size(); i++) {
+                if (table.getPrimaryKey().contains(columns.get(i))) {
+                    continue;
+                }
+                ByteBuffer value = from.getBytesUnsafe(i);
+                ByteBuffer old = to.getBytesUnsafe(i);
+                Integer at = stampIndexByColumn.get(i);
+                Stamp stamp = null;
+                if (at == null) {
+                    stamp = Objects.equals(value, old) ? null : new Stamp(now, 0);
+                } else if (value == null) {
+                    stamp = old == null ? null : new Stamp(to.getLong(at), 0); // of two equally old, a deletion wins
+                } else if (old == null) {
+                    stamp = new Stamp(from.getLong(at), ttl(from, at));
+                } else if (!value.equals(old) || from.getLong(at) > to.getLong(at) || ttl(from, at) == 0 != (ttl(to, at) == 0)
+                        || Math.abs(ttl(from, at) - ttl(to, at)) > SAME_TTL_SECONDS) {
+                    stamp = new Stamp(Math.max(from.getLong(at), to.getLong(at) + 1), ttl(from, at));
+                }
+                if (stamp != null) {
+                    columnsByStamp.computeIfAbsent(again ? new Stamp(Math.max(now, stamp.writeTime() + 1), stamp.ttl()) : stamp, s -> new ArrayList<>()).add(i);
+                }
+            }
+            return columnsByStamp;
+        }
+
+        private static int ttl(Row row, int at) {
+            return row.isNull(at + 1) ? 0 : row.getInt(at + 1);
+        }
+
+        /** When the newest value of a row was written. Null if not all of it has a time. */
+        Long writtenAt(Row row) {
+            if (stampIndexByColumn.size() + table.getPrimaryKey().size() < columns.size()) {
+                return null;
+            }
+            return stampIndexByColumn.values().stream().filter(at -> !row.isNull(at)).map(row::getLong).max(Long::compare).orElse(null);
+        }
+
+        List<ByteBuffer> keyOf(Row row) {
+            return table.getPrimaryKey().stream().map(column -> ByteBuffer.wrap(Bytes.getArray(row.getBytesUnsafe(columns.indexOf(column))))).toList();
+        }
+
+        long tokenOf(Row row) {
+            return row.getLong(tokenIndex);
+        }
+
+        /** One INSERT per distinct stamp. Columns it does not set are left alone; one that is null in the row is deleted. */
+        List<CompletionStage<?>> startWrites(Row row, Map<Stamp, List<Integer>> columnsByStamp) {
             List<CompletionStage<?>> writes = new ArrayList<>();
             columnsByStamp.forEach((stamp, indexes) -> {
                 BoundStatementBuilder statement = insert.boundStatementBuilder();
@@ -360,7 +446,7 @@ public class CassandraConnector implements LaminarConnector {
                 || error instanceof BusyConnectionException;
     }
 
-    private static void requireCopyable(TableMetadata source, TableMetadata dest) {
+    static void requireCopyable(TableMetadata source, TableMetadata dest) {
         for (ColumnMetadata column : source.getColumns().values()) {
             Validate.isTrue(!column.isStatic(), "Tables with static columns are not supported yet: %s", column.getName());
             Validate.isTrue(!column.getType().equals(DataTypes.COUNTER), "Counter tables are not supported yet: %s", column.getName());
@@ -437,7 +523,7 @@ public class CassandraConnector implements LaminarConnector {
         return partitions;
     }
 
-    private static TableMetadata table(CqlSession session, String tableName) {
+    static TableMetadata table(CqlSession session, String tableName) {
         CqlIdentifier keyspace = session.getKeyspace().orElseThrow();
         return session.getMetadata().getKeyspace(keyspace)
                 .flatMap(metadata -> metadata.getTable(CqlIdentifier.fromInternal(tableName)))
@@ -445,7 +531,7 @@ public class CassandraConnector implements LaminarConnector {
     }
 
     /** Without the keyspace, because the destination's may have another name; the session supplies it. */
-    private static String name(TableMetadata table) {
+    static String name(TableMetadata table) {
         return table.getName().asCql(false);
     }
 
@@ -453,7 +539,7 @@ public class CassandraConnector implements LaminarConnector {
         return "token(" + names(table.getPartitionKey()) + ")";
     }
 
-    private static String names(List<ColumnMetadata> columns) {
+    static String names(List<ColumnMetadata> columns) {
         return columns.stream().map(column -> column.getName().asCql(false)).collect(Collectors.joining(", "));
     }
 
