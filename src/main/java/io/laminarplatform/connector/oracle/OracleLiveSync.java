@@ -558,6 +558,9 @@ final class OracleLiveSync {
                         reportIfDue();
                         long scn = rs.getLong(1);
                         String transaction = rs.getString(3);
+                        if ("MISSING_SCN".equals(rs.getString(2))) { // a log file was reused while it was read; its archived copy is read next time
+                            throw new SQLTransientException("The source's log has a gap");
+                        }
                         if (only != null) {
                             if (only.transaction().equals(transaction)) {
                                 if ("COMMIT".equals(rs.getString(2))) {
@@ -575,7 +578,6 @@ final class OracleLiveSync {
                             case "ROLLBACK" -> forget(open.remove(transaction));
                             case "COMMIT" -> commit(transaction, scn);
                             case "DDL" -> define(rs, scn);
-                            case "MISSING_SCN" -> throw new IllegalStateException("The source's log has a gap." + START_OVER);
                             default -> hold(rs, transaction, scn);
                         }
                         if (changed.size() >= MAX_KEYS && scn > start) {

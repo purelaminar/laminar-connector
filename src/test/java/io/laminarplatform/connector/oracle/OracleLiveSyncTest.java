@@ -2,7 +2,11 @@ package io.laminarplatform.connector.oracle;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -10,11 +14,13 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.awaitility.Awaitility;
@@ -225,11 +231,55 @@ class OracleLiveSyncTest {
                 "INSERT INTO ITEMS (ID, N) SELECT LEVEL, 0 FROM DUAL CONNECT BY LEVEL <= 120000", // more than is held in memory
                 "COMMENT ON TABLE ITEMS IS 'harmless'", "CREATE INDEX PARTS_V ON PARTS (V)");
         run("src", "UPDATE ITEMS SET N = 1 WHERE ID = 7"); // must not be undone by the rows of the large transaction
-        succeeds(sync(connector, WorkUnitType.SYNC_CUTOVER));
+        AtomicInteger reads = new AtomicInteger(); // the first time the log is read, and then the first time for the large transaction
+        new OracleLiveSync(TABLES, () -> withGaps(connector.connectionTo("src").open(), reads, Set.of(1, 3)), connector.connectionTo("dst"))
+                .follow(following(new AtomicBoolean()), true);
         requireEqual(List.of("ITEMS", "PARTS"));
+        assertThat(reads.get()).as("each was read again").isGreaterThan(4);
 
         run("src", "ALTER TABLE PARTS ADD (EXTRA NUMBER)");
         assertThat(sync(connector, WorkUnitType.SYNC_CUTOVER).getFailureReason()).contains("PARTS").containsAnyOf("same on both sides", "start over");
+    }
+
+    /** What LogMiner shows when Oracle reuses a log file that it is reading: a mark, and then not the rest of that file. */
+    private static Connection withGaps(Connection source, AtomicInteger reads, Set<Integer> gaps) {
+        return wrap(Connection.class, source, (connection, prepare, sql) -> {
+            Object statement = prepare.invoke(connection, sql);
+            if (!"prepareStatement".equals(prepare.getName()) || !sql[0].toString().contains("V$LOGMNR_CONTENTS")) {
+                return statement;
+            }
+            return wrap(PreparedStatement.class, statement, (prepared, execute, none) -> {
+                Object result = execute.invoke(prepared, none);
+                return "executeQuery".equals(execute.getName()) && gaps.contains(reads.incrementAndGet()) ? withGap((ResultSet) result) : result;
+            });
+        });
+    }
+
+    private static ResultSet withGap(ResultSet all) {
+        AtomicInteger row = new AtomicInteger();
+        return wrap(ResultSet.class, all, (rows, method, arguments) -> {
+            if ("next".equals(method.getName()) && row.incrementAndGet() == 1001) {
+                for (int i = 0; i < 20_000; i++) {
+                    rows.next();
+                }
+            }
+            boolean mark = row.get() == 1000 && "getString".equals(method.getName()) && arguments[0].equals(2);
+            return mark ? "MISSING_SCN" : method.invoke(rows, arguments);
+        });
+    }
+
+    private interface Call<T> {
+        Object on(T wrapped, Method method, Object[] arguments) throws Exception;
+    }
+
+    private static <T> T wrap(Class<T> type, Object wrapped, Call<T> call) {
+        return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] {type}, (proxy, method, arguments) -> {
+            try {
+                return call.on(type.cast(wrapped), method, arguments);
+            } catch (InvocationTargetException e) {
+                throw e.getCause();
+            }
+        }));
     }
 
     @Test
