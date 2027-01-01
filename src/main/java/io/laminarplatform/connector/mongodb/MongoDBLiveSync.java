@@ -78,6 +78,8 @@ final class MongoDBLiveSync {
     private static final int VERSION_6 = 17; // the wire version of MongoDB 6.0
     private static final int CHANGES_LOST = 286;
     private static final int IMMUTABLE_ID = 66;
+    /** The member is no longer the primary, or is stopping. */
+    private static final Set<Integer> STEPPED_DOWN = Set.of(91, 189, 10058, 10107, 11600, 11602, 13435, 13436);
     /** What a resume token starts with, before the 16 digits of its time. */
     private static final String TIMESTAMP = "82";
     private static final int TIME_END = 18;
@@ -278,7 +280,12 @@ final class MongoDBLiveSync {
         }
     }
 
-    private static boolean passing(MongoException e) {
+    static boolean passing(MongoException e) {
+        // The driver does not recognize an election that is reported for each document of a bulk write.
+        if (e instanceof MongoBulkWriteException bulk && (bulk.getWriteErrors().stream().anyMatch(error -> STEPPED_DOWN.contains(error.getCode()))
+                || bulk.getWriteConcernError() != null && STEPPED_DOWN.contains(bulk.getWriteConcernError().getCode()))) {
+            return true;
+        }
         return e instanceof MongoSocketException || e instanceof MongoTimeoutException || e instanceof MongoNotPrimaryException
                 || e instanceof MongoNodeIsRecoveringException || e.hasErrorLabel("RetryableWriteError")
                 || e.hasErrorLabel("ResumableChangeStreamError");
