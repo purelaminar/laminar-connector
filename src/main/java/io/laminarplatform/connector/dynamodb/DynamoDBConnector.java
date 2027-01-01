@@ -15,6 +15,7 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -35,6 +36,7 @@ import io.laminarplatform.connector.spi.MigrationMode;
 import io.laminarplatform.connector.spi.TargetRegistry;
 import io.laminarplatform.connector.spi.WorkUnit;
 import io.laminarplatform.connector.spi.WorkUnitOutcome;
+import io.laminarplatform.connector.spi.WorkUnitType;
 import io.laminarplatform.connector.subprocess.ConnectorOp;
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
@@ -136,7 +138,7 @@ public class DynamoDBConnector implements LaminarConnector {
     public CapabilitySet declareCapabilities() {
         return CapabilitySet.builder()
                 .supportsChecksum(true)
-                .migrationModes(AwsClientProvider.migrationModes(awsClientProvider))
+                .migrationModes(Stream.concat(AwsClientProvider.migrationModes(awsClientProvider).stream(), Stream.of(MigrationMode.LIVE_SYNC)).toList())
                 .supportedProbeShapes(List.of(ProbeShape.READ_PROBE, ProbeShape.WRITE_PROBE))
                 .maxConcurrentOps(100)
                 .build();
@@ -283,13 +285,30 @@ public class DynamoDBConnector implements LaminarConnector {
                 case VALIDATE -> doValidate(unit);
                 case RIGHTSIZE -> doRightsize(unit);
                 case COPY -> doCopy(unit, params);
+                case SYNC_START -> {
+                    params.getCursorListener().advanced(liveSync(unit).start(), 0);
+                    yield SYNCED;
+                }
+                case SYNC, SYNC_CUTOVER -> {
+                    liveSync(unit).follow(params, unit.getType() == WorkUnitType.SYNC_CUTOVER);
+                    yield SYNCED;
+                }
+                case SYNC_STOP -> SYNCED; // a stream keeps its changes for 24 hours, sync or not
                 default -> WorkUnitResult.unsupported(CONNECTOR_TYPE, unit);
             };
         } catch (RuntimeException e) {
             log.error("{} work unit failed for table {} (operation {}): {}",
-                    unit.getType(), unit.getTableName(), unit.getOperationId(), e.getMessage());
+                    unit.getType(), ObjectUtils.firstNonNull(unit.getTableName(), unit.getTableNames()), unit.getOperationId(), e.getMessage());
             return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED).failureReason(e.getMessage()).build();
         }
+    }
+
+    private static final WorkUnitResult SYNCED = WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS).build();
+
+    private DynamoDBLiveSync liveSync(WorkUnit unit) {
+        String ref = unit.getSourceConnectionRef();
+        return new DynamoDBLiveSync(unit.getTableNames(), sourceClient(unit),
+                awsClientProvider.getSourceDynamoDbStreamsClient(region(ref), role(ref)), destClient(unit));
     }
 
     /**
@@ -308,7 +327,8 @@ public class DynamoDBConnector implements LaminarConnector {
         controller.onSourceDescribed(described.itemCount(), described.tableSizeBytes());
 
         List<String> keyNames = described.keySchema().stream().map(KeySchemaElement::attributeName).toList();
-        ScanRequest.Builder scan = ScanRequest.builder().tableName(table);
+        ScanRequest.Builder scan = ScanRequest.builder().tableName(table)
+                .consistentRead(unit.getTableNames() != null); // of a live sync, which has only the changes since it started
         if (params.getResumeAfter() != null) {
             scan.exclusiveStartKey(decodeKey(params.getResumeAfter()));
         }
@@ -419,7 +439,7 @@ public class DynamoDBConnector implements LaminarConnector {
     }
 
     /** Reads consistently, at twice the read cost, or an item written moments ago could look missing. */
-    private static ContentDigest digest(DynamoDbClient client, String tableName) {
+    static ContentDigest digest(DynamoDbClient client, String tableName) {
         ContentDigest digest = new ContentDigest();
         scan(client, ScanRequest.builder().tableName(tableName).consistentRead(true).build(), THROTTLED_SCAN_WAIT_MS, page -> page.items().forEach(item -> {
             digest.add(canonical(AttributeValue.fromM(item))).endItem();
