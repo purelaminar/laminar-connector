@@ -16,8 +16,10 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 import com.datastax.oss.driver.api.core.CqlSession;
+import com.datastax.oss.driver.api.core.NodeUnavailableException;
 import com.datastax.oss.driver.api.core.cql.PreparedStatement;
 import com.datastax.oss.driver.api.core.cql.Row;
+import com.datastax.oss.driver.api.core.servererrors.InvalidQueryException;
 
 import io.laminarplatform.connector.HealthStatus;
 import io.laminarplatform.connector.DispatchParams;
@@ -120,6 +122,12 @@ class CassandraConnectorTest {
         assertThat(copy("parts", cursor.get()).getOutcome()).isEqualTo(WorkUnitOutcome.SUCCESS);
         // The last partition is read again on purpose.
         assertThat(count("parts").getDestCount()).isEqualTo(1);
+    }
+
+    @Test
+    void aFullConnectionIsOverloadAndAnInvalidQueryIsNot() {
+        assertThat(CassandraConnector.isOverload(new NodeUnavailableException(cql.getMetadata().getNodes().values().iterator().next()))).isTrue();
+        assertThat(CassandraConnector.isOverload(new InvalidQueryException(null, "no such column"))).isFalse();
     }
 
     @Test

@@ -17,8 +17,8 @@ Amazon DynamoDB, Amazon S3, Amazon EBS, PostgreSQL, MySQL, Oracle, MongoDB, Cass
 | Engine | Moves data by |
 |---|---|
 | PostgreSQL, MySQL, MongoDB, DynamoDB | Direct copy, export and import, or live sync |
-| Oracle | Direct copy or live sync |
-| Cassandra, Redis | Direct copy |
+| Oracle, Cassandra | Direct copy or live sync |
+| Redis | Direct copy |
 | S3, EBS, Bigtable, Cosmos DB | Export and import |
 
 - **SQL databases and DynamoDB:** the destination table must already exist. MongoDB creates its collection.
@@ -40,7 +40,7 @@ Exports go through an S3 bucket you configure with `laminar.aws.staging-bucket` 
 
 ### Live sync
 
-PostgreSQL 13, MySQL 8.0 or MongoDB 6.0, or later, Oracle or DynamoDB. The source stays in use while its tables are copied; writes stop only for the cutover. Run these
+PostgreSQL 13, MySQL 8.0 or MongoDB 6.0, or later, Oracle, DynamoDB or Cassandra. The source stays in use while its tables are copied; writes stop only for the cutover. Run these
 work units with the same `operationId`, and `tableNames` set to every table:
 
 1. `SYNC_START` checks both sides and makes the source keep its changes. It waits for transactions open on the source.
@@ -49,7 +49,7 @@ work units with the same `operationId`, and `tableNames` set to every table:
 2. `COPY`, once for each table, with `tableName` as well.
 3. `SYNC` applies the changes until `RateController.cancelled()` is true. It can be stopped or killed, and run again, at any
    time. `DispatchParams.syncListener` is told how many bytes of log it is behind, or for
-   MongoDB, DynamoDB and Oracle how many seconds, and how many bytes the source is keeping.
+   MongoDB, DynamoDB, Oracle and Cassandra how many seconds, and how many bytes the source is keeping.
 4. Stop the writes, and the `SYNC`. Then `SYNC_CUTOVER` applies what is left and sets the destination's sequences or `AUTO_INCREMENT`. It fails if it
    sees the source still being written to; run it again after stopping the writes. It cannot see a write that comes later.
 5. `VALIDATE` each table, then `SYNC_STOP`.
@@ -134,6 +134,22 @@ transaction.** If a log that is still needed is gone, the sync has to start over
 - **Has to start over:** after a change to a table's structure or to one of its partitions. `TRUNCATE TABLE` is followed.
 - **Changes arrive about 2 seconds late,** and the cutover takes at least 5 seconds, as part of the log is read twice.
 - Tested with Oracle 23ai Free, not with 19c, RAC, Data Guard or hosted ones such as Amazon RDS.
+
+#### Cassandra
+
+**The sync reads both sides in full, over and over,** and writes what differs, as Cassandra keeps its log of changes only in files on its
+nodes. It rests for as long as each pass took. So how far it is behind, and how long the cutover takes, depend on the size of the
+tables: the cutover needs at least two passes while writes are stopped. On a laptop, a pass took about 3 seconds for 500,000 small rows.
+
+- **It never has to start over,** however long it was stopped. `SYNC_STOP` has nothing to do, and the bytes kept are always 0.
+- **Source:** a login with `SELECT` on the tables. `localDatacenter` must be the one your application writes to.
+- **Destination:** the same tables, empty, with the same columns and primary keys, and a login with `SELECT` and `MODIFY`.
+  **Nothing else may write to them:** rows that the source does not have are deleted.
+- **Both sides** need the `Murmur3Partitioner`, which is the default. Their clocks must be right.
+- **Refused:** tables with counters or static columns.
+- **Write times and expiry are kept,** except in collections that are not frozen: these get the time of the sync, and do not expire.
+- After a column is added on the source, add it on the destination and the sync goes on. `TRUNCATE` and `DELETE` are followed.
+- Tested with one node of Cassandra 4.1 and 5.0, not with a cluster, Amazon Keyspaces or ScyllaDB.
 
 ## Validation
 
