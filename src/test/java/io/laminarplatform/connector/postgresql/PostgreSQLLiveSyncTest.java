@@ -202,6 +202,20 @@ class PostgreSQLLiveSyncTest {
         }, THREADS);
     }
 
+    /** The driver cannot quote a row with bytes in its error, and then hides that it was only a conflict. */
+    @Test
+    void rowsWithBytesCanExchangeAUniqueValue() throws SQLException {
+        succeeds(sync(connector, WorkUnitType.SYNC_START));
+        run("src", "INSERT INTO items (handle, raw) SELECT i, '\\x00ff' FROM generate_series(1, 40) i;"
+                + " UPDATE items SET handle = NULL WHERE id <= 20");
+        run("src", "UPDATE items SET handle = id - 20 WHERE id > 20");
+        succeeds(connector.execute(unit(WorkUnitType.COPY).tableName("items").build(), params(new AtomicBoolean())));
+        succeeds(sync(connector, WorkUnitType.SYNC_CUTOVER));
+        WorkUnitResult compared = connector.execute(unit(WorkUnitType.VALIDATE).tableName("items").checksum(true).build(), null);
+        assertThat(compared.getItemsDiffering()).isZero();
+        assertThat(compared.getSourceCount()).isEqualTo(40);
+    }
+
     @Test
     void refusesWhatItCannotKeepInStep() throws SQLException {
         for (List<String> refused : List.of(

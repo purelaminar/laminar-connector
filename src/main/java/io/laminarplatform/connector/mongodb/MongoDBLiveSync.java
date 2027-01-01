@@ -3,6 +3,7 @@ package io.laminarplatform.connector.mongodb;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -305,7 +306,7 @@ final class MongoDBLiveSync {
         private final MongoChangeStreamCursor<ChangeStreamDocument<RawBsonDocument>> stream;
         private final Map<Key, Change> pending = new LinkedHashMap<>();
         /**
-         * Documents with a unique value that another one had on the destination, in the order of their changes. Each is
+         * Documents with a unique value that another one had on the destination. Each is
          * tried again when all changes up to fitsFrom are applied.
          * shortcut: all in memory, keep only the keys if many large documents exchange unique values.
          */
@@ -454,7 +455,8 @@ final class MongoDBLiveSync {
             }
             pending.clear();
             pendingBytes = 0;
-            position = waiting.isEmpty() ? received : waiting.values().iterator().next().before();
+            // The oldest: the tokens of a source sort by time, and the documents are not in that order.
+            position = waiting.values().stream().map(Change::before).min(Comparator.naturalOrder()).orElse(received);
             lastFlush = System.nanoTime();
         }
 

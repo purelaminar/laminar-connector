@@ -123,7 +123,8 @@ public class PostgreSQLConnector extends JdbcConnector {
     private PostgreSQLLiveSync liveSync(WorkUnit unit) {
         String source = unit.getSourceConnectionRef();
         return new PostgreSQLLiveSync(unit.getOperationId(), unit.getTableNames(), connectionTo(source),
-                connectionTo(unit.getDestConnectionRef()), connectionTo(source, PostgreSQLLiveSync.REPLICATION));
+                connectionTo(unit.getDestConnectionRef(), PostgreSQLLiveSync.DESTINATION),
+                connectionTo(source, PostgreSQLLiveSync.REPLICATION));
     }
 
     @Override

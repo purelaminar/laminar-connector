@@ -44,6 +44,8 @@ import org.postgresql.replication.PGReplicationStream;
 @Slf4j
 final class PostgreSQLLiveSync {
 
+    /** Without it, the driver quotes the row of a failed write, and fails itself if a column has bytes. */
+    static final Map<String, String> DESTINATION = Map.of("logServerErrorDetail", "false");
     /** IntervalStyle: one that any destination reads the same way. */
     static final Map<String, String> REPLICATION = Map.of("replication", "database", "assumeMinServerVersion", "13",
             "preferQueryMode", "simple", "options", "-c IntervalStyle=postgres");

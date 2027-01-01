@@ -340,6 +340,28 @@ class MongoDBLiveSyncTest {
         assertThat(dst.getCollection("items").countDocuments()).isEqualTo(2);
     }
 
+    /** The one that changed twice comes first in the batch, with the later position. */
+    @Test
+    void goesBackToTheOldestDocumentThatDoesNotFit() throws Exception {
+        succeeds(sync(connector, WorkUnitType.SYNC_START));
+        dst.getCollection("items").insertMany(List.of(new Document("_id", "not ours").append("handle", 1),
+                new Document("_id", "nor this").append("handle", 2)));
+        src.getCollection("items").insertOne(new Document("_id", 0)); // the first change is written alone
+        src.getCollection("items").insertOne(new Document("_id", 1).append("handle", 1));
+        src.getCollection("items").insertOne(new Document("_id", 2).append("handle", 2));
+        src.getCollection("items").updateOne(Filters.eq("_id", 1), Updates.set("n", 1));
+        src.getCollection("items").insertOne(new Document("_id", 3));
+        AtomicBoolean cancelled = new AtomicBoolean();
+        CompletableFuture<WorkUnitResult> syncing = CompletableFuture.supplyAsync(() -> sync(connector, WorkUnitType.SYNC, cancelled), THREADS);
+        Awaitility.await().until(() -> syncing.isDone() || dst.getCollection("items").countDocuments(Filters.eq("_id", 3)) == 1);
+        Thread.sleep(1500);
+        cancelled.set(true);
+        assertThat(syncing.get().getFailureReason()).isEqualTo("Cancelled");
+        dst.getCollection("items").deleteMany(Filters.in("_id", "not ours", "nor this"));
+        succeeds(sync(connector, WorkUnitType.SYNC_CUTOVER));
+        assertThat(dst.getCollection("items").countDocuments()).isEqualTo(4);
+    }
+
     private WorkUnitResult sync(LaminarConnector with, WorkUnitType type) {
         return sync(with, type, new AtomicBoolean());
     }
