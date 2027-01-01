@@ -12,17 +12,23 @@ import java.util.Map;
 import java.util.Set;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.api.core.ApiFuture;
 import com.google.api.gax.core.FixedCredentialsProvider;
 import com.google.api.gax.core.NoCredentialsProvider;
+import com.google.api.gax.rpc.ApiException;
+import com.google.api.gax.rpc.ApiExceptions;
 import com.google.auth.oauth2.GoogleCredentials;
 import com.google.cloud.bigtable.data.v2.BigtableDataClient;
 import com.google.cloud.bigtable.data.v2.BigtableDataSettings;
+import com.google.cloud.bigtable.data.v2.models.Mutation;
 import com.google.cloud.bigtable.data.v2.models.Query;
+import com.google.cloud.bigtable.data.v2.models.Range.ByteStringRange;
 import com.google.cloud.bigtable.data.v2.models.Row;
 import com.google.cloud.bigtable.data.v2.models.RowCell;
 import com.google.cloud.bigtable.data.v2.models.RowMutation;
 import com.google.cloud.bigtable.data.v2.models.TableId;
 import com.google.protobuf.ByteString;
+import io.laminarplatform.connector.AdaptiveBatchPump;
 import io.laminarplatform.connector.CapabilityManifest;
 import io.laminarplatform.connector.CapabilitySet;
 import io.laminarplatform.connector.ConnectorRegistry;
@@ -35,6 +41,7 @@ import io.laminarplatform.connector.ProbeShape;
 import io.laminarplatform.connector.Staging;
 import io.laminarplatform.connector.WorkUnitResult;
 import io.laminarplatform.connector.aws.AwsClientProvider;
+import io.laminarplatform.connector.spi.MigrationMode;
 import io.laminarplatform.connector.spi.Target;
 import io.laminarplatform.connector.spi.TargetRegistry;
 import io.laminarplatform.connector.spi.WorkUnit;
@@ -54,6 +61,10 @@ public class BigtableConnector implements LaminarConnector {
 
     public static final String CONNECTOR_TYPE = "GCP_BIGTABLE";
 
+    private static final int BATCH_ROWS = 25;
+    private static final int MAX_ATTEMPTS_PER_BATCH = 10;
+    private static final WorkUnitResult SYNCED = WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS).build();
+
     private final TargetRegistry targetRegistry;
     private final CredentialResolver<BigtableCredentials> credentialResolver;
     private final AwsClientProvider awsClientProvider;
@@ -70,6 +81,7 @@ public class BigtableConnector implements LaminarConnector {
     @Override
     public CapabilitySet declareCapabilities() {
         return CapabilitySet.builder()
+                .migrationModes(List.of(MigrationMode.EXPORT_IMPORT, MigrationMode.LIVE_SYNC))
                 .supportsChecksum(true)
                 .supportedProbeShapes(List.of(ProbeShape.READ_PROBE))
                 .maxConcurrentOps(50)
@@ -107,11 +119,14 @@ public class BigtableConnector implements LaminarConnector {
                 case EXPORT -> doExport(unit, params);
                 case IMPORT -> doImport(unit, params);
                 case VALIDATE -> doValidate(unit);
+                case COPY -> doCopy(unit, params);
+                case SYNC_START, SYNC, SYNC_CUTOVER -> doSync(unit, params);
+                case SYNC_STOP -> SYNCED; // the source keeps nothing for a sync
                 default -> WorkUnitResult.unsupported(CONNECTOR_TYPE, unit);
             };
         } catch (RuntimeException | IOException e) {
             log.error("{} work unit failed for table {} (operation {}): {}",
-                    unit.getType(), unit.getTableName(), unit.getOperationId(), e.getMessage());
+                    unit.getType(), ObjectUtils.defaultIfNull(unit.getTableName(), unit.getTableNames()), unit.getOperationId(), e.getMessage());
             return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED).failureReason(e.getMessage()).build();
         }
     }
@@ -145,6 +160,60 @@ public class BigtableConnector implements LaminarConnector {
                 client.mutateRow(fromRecord(unit.getTableName(), objectMapper.readValue(rows.next(), RowRecord.class)));
             }
             return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS).opsCompleted((int) rowCount).build();
+        }
+    }
+
+    private WorkUnitResult doCopy(WorkUnit unit, DispatchParams params) {
+        TableId table = TableId.of(unit.getTableName());
+        try (BigtableDataClient source = connect(resolveConfig(unit.getSourceConnectionRef()));
+                BigtableDataClient dest = connect(resolveConfig(unit.getDestConnectionRef()))) {
+            Query query = Query.create(table);
+            if (params.getResumeAfter() != null) {
+                query.range(ByteStringRange.unbounded().startOpen(unbase64(params.getResumeAfter())));
+            }
+            AdaptiveBatchPump.Result result = AdaptiveBatchPump.run(source.readRows(query).iterator(), BATCH_ROWS,
+                    rows -> write(dest, table, rows), params.controller(), MAX_ATTEMPTS_PER_BATCH, row -> base64(row.getKey()),
+                    params.getCursorListener());
+            log.info("COPY of table {} (operation {}): {} rows, {} writes, {} throttled", unit.getTableName(), unit.getOperationId(),
+                    result.getItemsWritten(), result.getOpsIssued(), result.getOpsThrottled());
+            return result.toWorkUnitResult();
+        }
+    }
+
+    /** Returns the rows that the destination could not take now. */
+    private static List<Row> write(BigtableDataClient dest, TableId table, List<Row> rows) {
+        List<ApiFuture<Void>> writes = rows.stream().map(row -> dest.mutateRowAsync(RowMutation.create(table, row.getKey(), replacing(row)))).toList();
+        List<Row> rejected = new ArrayList<>();
+        for (int i = 0; i < rows.size(); i++) {
+            try {
+                ApiExceptions.callAndTranslateApiException(writes.get(i));
+            } catch (ApiException e) {
+                if (!e.isRetryable()) {
+                    throw e;
+                }
+                rejected.add(rows.get(i));
+            }
+        }
+        return rejected;
+    }
+
+    /** All at once, so that nobody sees the row without its cells. Bigtable takes at most 100,000 changes at once. */
+    static Mutation replacing(Row row) {
+        Mutation mutation = Mutation.create().deleteRow();
+        row.getCells().forEach(cell -> mutation.setCell(cell.getFamily(), cell.getQualifier(), cell.getTimestamp(), cell.getValue()));
+        return mutation;
+    }
+
+    private WorkUnitResult doSync(WorkUnit unit, DispatchParams params) {
+        try (BigtableDataClient source = connect(resolveConfig(unit.getSourceConnectionRef()));
+                BigtableDataClient dest = connect(resolveConfig(unit.getDestConnectionRef()));
+                BigtableLiveSync sync = new BigtableLiveSync(source, dest, unit.getTableNames(), params)) {
+            switch (unit.getType()) {
+                case SYNC_START -> sync.check();
+                case SYNC -> sync.follow();
+                default -> sync.cutOver();
+            }
+            return SYNCED;
         }
     }
 

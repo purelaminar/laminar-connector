@@ -18,8 +18,8 @@ Amazon DynamoDB, Amazon S3, Amazon EBS, PostgreSQL, MySQL, Oracle, MongoDB, Cass
 |---|---|
 | PostgreSQL, MySQL, MongoDB, DynamoDB | Direct copy, export and import, or live sync |
 | Oracle, Cassandra, Redis | Direct copy or live sync |
-| Cosmos DB | Export and import, or live sync |
-| S3, EBS, Bigtable | Export and import |
+| Cosmos DB, Bigtable | Export and import, or live sync |
+| S3, EBS | Export and import |
 
 - **SQL databases and DynamoDB:** the destination table must already exist. MongoDB creates its collection.
 - **Oracle:** table names are matched exactly, so usually upper case.
@@ -40,7 +40,7 @@ Exports go through an S3 bucket you configure with `laminar.aws.staging-bucket` 
 
 ### Live sync
 
-PostgreSQL 13, MySQL 8.0, MongoDB 6.0 or Redis 6, or later, Oracle, DynamoDB, Cassandra or Cosmos DB. The source stays in use while its tables are copied; writes stop only for the cutover. Run these
+PostgreSQL 13, MySQL 8.0, MongoDB 6.0 or Redis 6, or later, Oracle, DynamoDB, Cassandra, Cosmos DB or Bigtable. The source stays in use while its tables are copied; writes stop only for the cutover. Run these
 work units with the same `operationId`, and `tableNames` set to every table:
 
 1. `SYNC_START` checks both sides and makes the source keep its changes. It waits for transactions open on the source.
@@ -49,7 +49,7 @@ work units with the same `operationId`, and `tableNames` set to every table:
 2. `COPY`, once for each table, with `tableName` as well.
 3. `SYNC` applies the changes until `RateController.cancelled()` is true. It can be stopped or killed, and run again, at any
    time. `DispatchParams.syncListener` is told how many bytes of log it is behind, or for
-   MongoDB, DynamoDB, Oracle, Cassandra, Redis and Cosmos DB how many seconds, and how many bytes the source is keeping.
+   MongoDB, DynamoDB, Oracle, Cassandra, Redis, Cosmos DB and Bigtable how many seconds, and how many bytes the source is keeping.
 4. Stop the writes, and the `SYNC`. Then `SYNC_CUTOVER` applies what is left and sets the destination's sequences or `AUTO_INCREMENT`. It fails if it
    sees the source still being written to; run it again after stopping the writes. It cannot see a write that comes later.
 5. `VALIDATE` each table, then `SYNC_STOP`.
@@ -179,6 +179,20 @@ stay on the destination until the cutover, which compares the keys of both sides
 - **Time to live starts again** when an item is written to the destination. Items that expire during the cutover make the row counts differ.
 - Indexing policies, stored procedures, triggers and the like are not copied.
 - Tested with Microsoft's emulator only, not with a real account, several write regions or direct connections.
+
+#### Bigtable
+
+**The sync reads both sides in full, over and over,** and writes the rows that differ. It rests for as long as each pass took. So how far it is
+behind, and how long the cutover takes, depend on the size of the tables: the cutover needs at least two passes while writes are stopped.
+Change streams are not used, and need not be turned on.
+
+- **It never has to start over,** however long it was stopped. `SYNC_STOP` has nothing to do, and the bytes kept are always 0.
+- **Destination:** the same tables, empty, with the same column families and garbage collection rules. **Nothing else may write to them:** rows
+  that the source does not have are deleted.
+- **Both sides:** use an app profile with single-cluster routing. With another, a read may not see the last writes.
+- Cells keep their timestamps. All versions are copied that the source has not collected yet.
+- Rows with 100,000 cells or more, and aggregate column families, cannot be written.
+- Tested with Google's emulator only, not with a real instance.
 
 ## Validation
 
