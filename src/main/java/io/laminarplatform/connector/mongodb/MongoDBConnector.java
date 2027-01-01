@@ -13,9 +13,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.stream.Stream;
 
 import com.mongodb.MongoBulkWriteException;
 import com.mongodb.MongoException;
+import com.mongodb.ReadConcern;
 import com.mongodb.bulk.BulkWriteError;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
@@ -47,6 +49,7 @@ import io.laminarplatform.connector.spi.Target;
 import io.laminarplatform.connector.spi.TargetRegistry;
 import io.laminarplatform.connector.spi.WorkUnit;
 import io.laminarplatform.connector.spi.WorkUnitOutcome;
+import io.laminarplatform.connector.spi.WorkUnitType;
 import io.laminarplatform.connector.subprocess.ConnectorOp;
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
@@ -115,7 +118,7 @@ public class MongoDBConnector implements LaminarConnector {
         return CapabilitySet.builder()
                 .supportsChecksum(true)
                 .supportsOutOfBandTelemetry(true)
-                .migrationModes(AwsClientProvider.migrationModes(awsClientProvider))
+                .migrationModes(Stream.concat(AwsClientProvider.migrationModes(awsClientProvider).stream(), Stream.of(MigrationMode.LIVE_SYNC)).toList())
                 .supportedProbeShapes(List.of(ProbeShape.READ_PROBE))
                 .maxConcurrentOps(20)
                 .supportedRemediationActions(List.of(
@@ -228,13 +231,30 @@ public class MongoDBConnector implements LaminarConnector {
                 case VALIDATE -> doValidate(unit);
                 case REMEDIATE -> doRemediate(unit);
                 case COPY -> doCopy(unit, params);
+                case SYNC_START -> {
+                    params.getCursorListener().advanced(liveSync(unit).start(), 0);
+                    yield SYNCED;
+                }
+                case SYNC, SYNC_CUTOVER -> {
+                    liveSync(unit).follow(params, unit.getType() == WorkUnitType.SYNC_CUTOVER);
+                    yield SYNCED;
+                }
+                case SYNC_STOP -> SYNCED; // the source keeps its oplog for as long as it is set to, sync or not
                 default -> WorkUnitResult.unsupported(CONNECTOR_TYPE, unit);
             };
         } catch (RuntimeException e) {
             log.error("{} work unit failed for collection {} (operation {}): {}",
-                    unit.getType(), unit.getTableName(), unit.getOperationId(), e.getMessage());
+                    unit.getType(), ObjectUtils.firstNonNull(unit.getTableName(), unit.getTableNames()), unit.getOperationId(), e.getMessage());
             return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED).failureReason(e.getMessage()).build();
         }
+    }
+
+    private static final WorkUnitResult SYNCED = WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS).build();
+
+    private MongoDBLiveSync liveSync(WorkUnit unit) {
+        MongoDBConnectionConfig source = resolveConfig(unit.getSourceConnectionRef());
+        MongoDBConnectionConfig dest = resolveConfig(unit.getDestConnectionRef());
+        return new MongoDBLiveSync(unit.getTableNames(), () -> connect(source), source.getDatabase(), () -> connect(dest), dest.getDatabase());
     }
 
     private WorkUnitResult doValidate(WorkUnit unit) {
@@ -329,6 +349,9 @@ public class MongoDBConnector implements LaminarConnector {
             Document stats = sourceDb.runCommand(new Document("collStats", collection));
             controller.onSourceDescribed(((Number) stats.get("count", 0)).longValue(),
                     ((Number) stats.get("size", 0)).longValue());
+            if (unit.getTableNames() != null) { // of a live sync: a write that a failover undoes is in no change stream
+                sourceDb = sourceDb.withReadConcern(ReadConcern.MAJORITY);
+            }
             MongoCollection<Document> target = destClient.getDatabase(dest.getDatabase()).getCollection(collection);
             AdaptiveBatchPump.Result result;
             Bson filter = params.getResumeAfter() == null ? new Document() : resumeFilter(params.getResumeAfter());
