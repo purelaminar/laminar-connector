@@ -17,7 +17,7 @@ public class WorkUnit {
     private final String workUnitId;
     private final String operationId;
     private final String tableName;
-    /** Live sync only, in place of tableName: every table of the sync. */
+    /** Live sync only: every table of the sync. Its COPY units have tableName too. */
     private final List<String> tableNames;
     private final String partitionKey;
     private final WorkUnitType type;
