@@ -54,8 +54,14 @@ public final class JdbcCopy {
      * or unique key: without one, a rerun inserts the rows again. A database with no
      * such clause sets duplicateKeyError instead, the vendor code of a duplicate key: its rows go as
      * a JDBC batch of one-row INSERTs, and rows failing with that code are skipped. Otherwise it is 0.
+     * values comes between the column names and the values of an INSERT.
      */
-    public record Dialect(char quote, int fetchSize, String describeSql, String skipDuplicates, int duplicateKeyError) {
+    public record Dialect(char quote, int fetchSize, String describeSql, String skipDuplicates, int duplicateKeyError,
+            String values) {
+        public Dialect(char quote, int fetchSize, String describeSql, String skipDuplicates, int duplicateKeyError) {
+            this(quote, fetchSize, describeSql, skipDuplicates, duplicateKeyError, " VALUES ");
+        }
+
         public Dialect(char quote, int fetchSize, String describeSql, String skipDuplicates) {
             this(quote, fetchSize, describeSql, skipDuplicates, 0);
         }
@@ -159,7 +165,7 @@ public final class JdbcCopy {
             List<String> columns, int[] types, Iterator<Object[]> rows, RateController controller,
             Function<Object[], String> keyOf, AdaptiveBatchPump.CursorListener cursorListener) {
         List<String> names = columns.stream().map(column -> quoteName(dialect, column)).toList();
-        String into = "INTO " + quotedTable + " (" + String.join(", ", names) + ") VALUES ";
+        String into = "INTO " + quotedTable + " (" + String.join(", ", names) + ")" + dialect.values();
         String rowPlaceholders = "(" + String.join(", ", Collections.nCopies(names.size(), "?")) + ")";
         ConcurrentLinkedQueue<Connection> pool = new ConcurrentLinkedQueue<>();
         List<Connection> opened = Collections.synchronizedList(new ArrayList<>());

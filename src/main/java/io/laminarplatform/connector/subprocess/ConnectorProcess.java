@@ -137,7 +137,8 @@ final class ConnectorProcess {
         return DispatchParams.builder().concurrency(params.concurrency()).issueRateOpsPerSec(params.issueRateOpsPerSec())
                 .leaseTimeout(params.leaseTimeout()).resumeAfter(params.resumeAfter())
                 .rateController(params.controller() == null ? null : new HostRateController(params.controller().maxConcurrency()))
-                .cursorListener((cursor, items) -> send(Event.of(new Cursor(cursor, items)))).build();
+                .cursorListener((cursor, items) -> send(Event.of(new Cursor(cursor, items))))
+                .syncListener(status -> send(Event.of(status))).build();
     }
 
     private void send(Event event) {

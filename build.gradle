@@ -32,6 +32,7 @@ allprojects {
             reproducibleFileOrder = true
         }
         test {
+            jvmArgs '-da:org.postgresql...' // its own assertions fail when a connection is lost during a batch
             useJUnitPlatform {
                 // Testcontainers tests need a Docker socket: ./gradlew test -PexcludeTestcontainers to skip them.
                 if (project.hasProperty('excludeTestcontainers')) {

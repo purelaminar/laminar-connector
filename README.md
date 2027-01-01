@@ -16,7 +16,8 @@ Amazon DynamoDB, Amazon S3, Amazon EBS, PostgreSQL, MySQL, Oracle, MongoDB, Cass
 
 | Engine | Moves data by |
 |---|---|
-| DynamoDB, PostgreSQL, MySQL, MongoDB | Direct copy, or export and import |
+| PostgreSQL | Direct copy, export and import, or live sync |
+| DynamoDB, MySQL, MongoDB | Direct copy, or export and import |
 | Oracle, Cassandra, Redis | Direct copy |
 | S3, EBS, Bigtable, Cosmos DB | Export and import |
 
@@ -36,6 +37,28 @@ Exports go through an S3 bucket you configure with `laminar.aws.staging-bucket` 
 - **EBS:** a snapshot per operation, copied to the destination's region. An import or validation looks up its own operation's snapshot by description. Each work unit ends when AWS has finished, however long that takes, or when it is cancelled. Tested against a mocked AWS only.
 - Importing PostgreSQL, MySQL or MongoDB data twice skips rows whose key is already there.
 - Nothing deletes the files. They hold your data, so give the bucket a lifecycle rule, and let only this service and those roles write to it.
+
+### Live sync
+
+PostgreSQL 13 or later only. The source stays in use while its tables are copied; writes stop only for the cutover. Run these
+work units with the same `operationId`, and `tableNames` set to every table:
+
+1. `SYNC_START` checks both sides and makes the source keep its changes. It waits for transactions open on the source.
+2. `COPY`, once for each table, with `tableName`.
+3. `SYNC` applies the changes until `RateController.cancelled()` is true. It can be stopped or killed, and run again, at any
+   time. `DispatchParams.syncListener` is told how many bytes of log it is behind, and how many the source is keeping.
+4. Stop the writes, and the `SYNC`. Then `SYNC_CUTOVER` applies what is left and sets the destination's sequences. It fails if it
+   sees the source still being written to; run it again after stopping the writes. It cannot see a write that comes later.
+5. `VALIDATE` each table, then `SYNC_STOP`.
+
+**Always run `SYNC_STOP`, also for a sync you give up.** Until then the source keeps every change that is not yet applied, which
+can fill its disk. `max_slot_wal_keep_size` on the source limits that; if the limit is reached, the sync has to start over.
+
+- **Source:** `wal_level=logical`, and a login that has replication rights, owns the tables and may create a publication.
+- **Destination:** the same tables, empty, with the same columns and primary keys. Remove or disable triggers and foreign keys until after the cutover.
+- **Refused:** a table with no primary key, or with a generated column outside it.
+- **Not followed:** a change to a table's structure stops the sync with a `failureReason`. Attaching, detaching, dropping or truncating a single partition is not noticed, so avoid it.
+- A lost connection is retried for 10 minutes.
 
 ## Validation
 
@@ -73,7 +96,7 @@ There's no published artifact yet. Build from source:
 | Type | Package | What it is |
 |---|---|---|
 | `LaminarConnector` | `connector` | The interface every connector implements. |
-| `WorkUnit` | `connector.spi` | One unit of work: `type` (`EXPORT`, `IMPORT`, `VALIDATE`, `COPY`, `REMEDIATE`, `RIGHTSIZE`, `BOOTSTRAP`), `tableName`, `operationId`, `sourceConnectionRef`, `destConnectionRef`, for remediation an `action`, and for validation `checksum`. |
+| `WorkUnit` | `connector.spi` | One unit of work: `type` (`EXPORT`, `IMPORT`, `VALIDATE`, `COPY`, `REMEDIATE`, `RIGHTSIZE`, `BOOTSTRAP`, and the `SYNC_` types), `tableName`, or `tableNames` for a live sync, `operationId`, `sourceConnectionRef`, `destConnectionRef`, for remediation an `action`, and for validation `checksum`. |
 | `DispatchParams` | `connector` | How to run it: `concurrency`, `issueRateOpsPerSec`, `leaseTimeout`, and for `COPY` a `rateController` plus an optional `resumeAfter` cursor and `cursorListener` for checkpointing. |
 | `WorkUnitResult` | `connector` | `outcome` (`SUCCESS`, `FAILED`, `THROTTLED`, `LEASE_EXPIRED`), counts, latencies, `throttleSignalReceived`, `failureReason`. |
 | `Target` / `TargetRegistry` | `connector.spi` | A named endpoint: `connectorType`, a `connectionConfig` map and a `credentialRef`. Work units refer to targets by id. |
@@ -194,7 +217,7 @@ LaminarConnector postgres = new IsolatedConnector(
 - **A process that hangs is killed**, and its work unit fails. The third and fourth arguments are how long it may go without reporting a batch: before its first, and after that. Only a copy reports batches, so the third is also all the time a validation has.
 - **Cancelling:** once `rateController.cancelled()` returns true the process is killed. Without isolation a copy stops at its next batch instead, unless the database has stopped answering.
 - The last argument is a command to put in front, such as `nice`.
-- **Which connectors:** any whose public constructor takes only a `TargetRegistry`, a `CredentialResolver` and a `ConnectorRegistry`. That is PostgreSQL, MySQL, MongoDB, Oracle, Cassandra and Redis, for direct copy, and your own.
+- **Which connectors:** any whose public constructor takes only a `TargetRegistry`, a `CredentialResolver` and a `ConnectorRegistry`. That is PostgreSQL, MySQL, MongoDB, Oracle, Cassandra and Redis, for direct copy and live sync, and your own.
 - **Cost:** starting Java, up to a second or two for each work unit, and up to the heap limit plus Java's own overhead in memory for each one running.
 - `healthCheck()` and `readTelemetry()` report nothing, because no process is left running to ask.
 

@@ -29,6 +29,7 @@ import io.laminarplatform.connector.spi.WorkUnitOutcome;
 import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.ObjectUtils;
 
 /** Copy, validation, remediation and health for the databases reached over JDBC. */
 @Slf4j
@@ -85,7 +86,8 @@ public abstract class JdbcConnector implements LaminarConnector {
             return run(unit, params);
         } catch (RuntimeException | SQLException e) {
             log.error("{} work unit failed for table {} (operation {}): {}",
-                    unit.getType(), unit.getTableName(), unit.getOperationId(), e.getMessage());
+                    unit.getType(), ObjectUtils.defaultIfNull(unit.getTableName(), unit.getTableNames()), unit.getOperationId(),
+                    e.getMessage());
             return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED).failureReason(e.getMessage()).build();
         }
     }
