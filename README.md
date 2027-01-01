@@ -18,7 +18,8 @@ Amazon DynamoDB, Amazon S3, Amazon EBS, PostgreSQL, MySQL, Oracle, MongoDB, Cass
 |---|---|
 | PostgreSQL, MySQL, MongoDB, DynamoDB | Direct copy, export and import, or live sync |
 | Oracle, Cassandra, Redis | Direct copy or live sync |
-| S3, EBS, Bigtable, Cosmos DB | Export and import |
+| Cosmos DB | Export and import, or live sync |
+| S3, EBS, Bigtable | Export and import |
 
 - **SQL databases and DynamoDB:** the destination table must already exist. MongoDB creates its collection.
 - **Oracle:** table names are matched exactly, so usually upper case.
@@ -39,16 +40,16 @@ Exports go through an S3 bucket you configure with `laminar.aws.staging-bucket` 
 
 ### Live sync
 
-PostgreSQL 13, MySQL 8.0, MongoDB 6.0 or Redis 6, or later, Oracle, DynamoDB or Cassandra. The source stays in use while its tables are copied; writes stop only for the cutover. Run these
+PostgreSQL 13, MySQL 8.0, MongoDB 6.0 or Redis 6, or later, Oracle, DynamoDB, Cassandra or Cosmos DB. The source stays in use while its tables are copied; writes stop only for the cutover. Run these
 work units with the same `operationId`, and `tableNames` set to every table:
 
 1. `SYNC_START` checks both sides and makes the source keep its changes. It waits for transactions open on the source.
-   MySQL, MongoDB, DynamoDB and Oracle do not remember how far the sync is, so `DispatchParams.cursorListener` is told. Save the latest cursor, and give it
+   MySQL, MongoDB, DynamoDB, Oracle and Cosmos DB do not remember how far the sync is, so `DispatchParams.cursorListener` is told. Save the latest cursor, and give it
    back as `resumeAfter` to every later `SYNC` and `SYNC_CUTOVER`, which report newer ones.
 2. `COPY`, once for each table, with `tableName` as well.
 3. `SYNC` applies the changes until `RateController.cancelled()` is true. It can be stopped or killed, and run again, at any
    time. `DispatchParams.syncListener` is told how many bytes of log it is behind, or for
-   MongoDB, DynamoDB, Oracle, Cassandra and Redis how many seconds, and how many bytes the source is keeping.
+   MongoDB, DynamoDB, Oracle, Cassandra, Redis and Cosmos DB how many seconds, and how many bytes the source is keeping.
 4. Stop the writes, and the `SYNC`. Then `SYNC_CUTOVER` applies what is left and sets the destination's sequences or `AUTO_INCREMENT`. It fails if it
    sees the source still being written to; run it again after stopping the writes. It cannot see a write that comes later.
 5. `VALIDATE` each table, then `SYNC_STOP`.
@@ -163,6 +164,21 @@ whole. What changed without a connection is not known, so each `SYNC`, lost conn
 - **Large values that change often are costly:** one new list element copies the whole list.
 - **Expiry is kept.** Keys that only expire do not stop a cutover.
 - Redis Cluster is refused. Tested with Redis 6.2 and 7, not with Valkey or hosted ones such as Amazon ElastiCache.
+
+#### Cosmos DB
+
+For the NoSQL API. Changes come from the change feed that every container has. **It does not tell of deletions:** items deleted on the source
+stay on the destination until the cutover, which compares the keys of both sides and deletes them.
+
+- **It never has to start over,** however long it was stopped. Without a cursor, or if a container was created again, all items are read again.
+  `SYNC_STOP` has nothing to do, and the bytes kept are always 0.
+- **Source:** nothing to turn on. Reading uses its request units.
+- **Destination:** the same containers, empty, with the same partition key paths and without unique keys. **Nothing else may write to them:**
+  items that the source does not have are deleted.
+- **The cutover's time depends on the number of items,** as it reads every key on both sides. It needs 8 bytes of memory for each item of the source.
+- **Time to live starts again** when an item is written to the destination. Items that expire during the cutover make the row counts differ.
+- Indexing policies, stored procedures, triggers and the like are not copied.
+- Tested with Microsoft's emulator only, not with a real account, several write regions or direct connections.
 
 ## Validation
 
@@ -285,7 +301,7 @@ Connectors are ordinary Spring `@Component`s. They only need `spring-context`, n
 | Redis | `host`, `port` (6379), `database` (0), `tls` (on unless `false`) |
 | S3 | `bucket`, `region`, `roleArn` |
 | EBS | `volumeId`, `region`, `roleArn` |
-| Cosmos DB | `endpoint`, `database`, `partitionKeyPath` |
+| Cosmos DB | `endpoint`, `database`, `partitionKeyPath` (`/id`, for imports only), `gatewayMode` (`true` if only the endpoint's own port can be reached) |
 | Bigtable | `projectId`, `instanceId`, `appProfileId`, `emulatorHost`, `emulatorPort` |
 | DynamoDB | `region`, `roleArn`. A work unit can also name a region, such as `us-east-1`, in place of a target. |
 
