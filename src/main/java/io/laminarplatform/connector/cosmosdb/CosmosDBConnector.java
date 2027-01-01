@@ -8,17 +8,21 @@ import java.util.Map;
 import java.util.Set;
 
 import com.azure.cosmos.ConsistencyLevel;
+import com.azure.cosmos.CosmosAsyncClient;
+import com.azure.cosmos.CosmosAsyncContainer;
 import com.azure.cosmos.CosmosClient;
 import com.azure.cosmos.CosmosClientBuilder;
 import com.azure.cosmos.CosmosContainer;
+import com.azure.cosmos.ThrottlingRetryOptions;
 import com.azure.cosmos.models.CosmosItemRequestOptions;
 import com.azure.cosmos.models.CosmosQueryRequestOptions;
-import com.azure.cosmos.models.PartitionKey;
+import com.azure.cosmos.models.PartitionKeyDefinition;
 import com.azure.cosmos.util.CosmosPagedIterable;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.laminarplatform.connector.AdaptiveBatchPump;
 import io.laminarplatform.connector.CapabilityManifest;
 import io.laminarplatform.connector.CapabilitySet;
 import io.laminarplatform.connector.ConnectorRegistry;
@@ -32,10 +36,12 @@ import io.laminarplatform.connector.RateController;
 import io.laminarplatform.connector.Staging;
 import io.laminarplatform.connector.WorkUnitResult;
 import io.laminarplatform.connector.aws.AwsClientProvider;
+import io.laminarplatform.connector.spi.MigrationMode;
 import io.laminarplatform.connector.spi.Target;
 import io.laminarplatform.connector.spi.TargetRegistry;
 import io.laminarplatform.connector.spi.WorkUnit;
 import io.laminarplatform.connector.spi.WorkUnitOutcome;
+import io.laminarplatform.connector.spi.WorkUnitType;
 import io.laminarplatform.connector.subprocess.ConnectorOp;
 import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
@@ -54,7 +60,10 @@ public class CosmosDBConnector implements LaminarConnector {
     private static final String SELECT_ALL_QUERY = "SELECT * FROM c";
 
     /** Set by Cosmos DB itself, so they differ between containers. */
-    private static final List<String> SYSTEM_FIELDS = List.of("_rid", "_self", "_etag", "_attachments", "_ts");
+    static final List<String> SYSTEM_FIELDS = List.of("_rid", "_self", "_etag", "_attachments", "_ts");
+    private static final int BATCH_ITEMS = 25;
+    private static final int MAX_ATTEMPTS_PER_BATCH = 10;
+    private static final WorkUnitResult SYNCED = WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS).build();
     private static final ObjectMapper SORTED_JSON = new ObjectMapper().enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);
 
     private final TargetRegistry targetRegistry;
@@ -73,6 +82,7 @@ public class CosmosDBConnector implements LaminarConnector {
     @Override
     public CapabilitySet declareCapabilities() {
         return CapabilitySet.builder()
+                .migrationModes(List.of(MigrationMode.EXPORT_IMPORT, MigrationMode.LIVE_SYNC))
                 .supportsChecksum(true)
                 .supportedProbeShapes(List.of(ProbeShape.READ_PROBE))
                 .maxConcurrentOps(50)
@@ -110,11 +120,14 @@ public class CosmosDBConnector implements LaminarConnector {
                 case EXPORT -> doExport(unit, params);
                 case IMPORT -> doImport(unit, params);
                 case VALIDATE -> doValidate(unit);
+                case COPY -> doCopy(unit, params);
+                case SYNC_START, SYNC, SYNC_CUTOVER -> doSync(unit, params);
+                case SYNC_STOP -> SYNCED; // the source keeps nothing for a sync
                 default -> WorkUnitResult.unsupported(CONNECTOR_TYPE, unit);
             };
         } catch (RuntimeException | IOException e) {
             log.error("{} work unit failed for container {} (operation {}): {}",
-                    unit.getType(), unit.getTableName(), unit.getOperationId(), e.getMessage());
+                    unit.getType(), ObjectUtils.defaultIfNull(unit.getTableName(), unit.getTableNames()), unit.getOperationId(), e.getMessage());
             return WorkUnitResult.builder().outcome(WorkUnitOutcome.FAILED).failureReason(e.getMessage()).build();
         }
     }
@@ -133,6 +146,36 @@ public class CosmosDBConnector implements LaminarConnector {
         }
     }
 
+    private WorkUnitResult doCopy(WorkUnit unit, DispatchParams params) {
+        CosmosDBConnectionConfig from = resolveConfig(unit.getSourceConnectionRef());
+        CosmosDBConnectionConfig to = resolveConfig(unit.getDestConnectionRef());
+        // The pump has to see every rejected write, to find the speed that the destination takes.
+        try (CosmosAsyncClient source = clientBuilder(from).buildAsyncClient(); CosmosAsyncClient dest = clientBuilder(to)
+                .throttlingRetryOptions(new ThrottlingRetryOptions().setMaxRetryAttemptsOnThrottledRequests(0)).buildAsyncClient()) {
+            CosmosAsyncContainer items = source.getDatabase(from.getDatabase()).getContainer(unit.getTableName());
+            CosmosItems written = CosmosItems.in(dest.getDatabase(to.getDatabase()).getContainer(unit.getTableName()));
+            AdaptiveBatchPump.Result result = AdaptiveBatchPump.run(
+                    items.queryItems(SELECT_ALL_QUERY, new CosmosQueryRequestOptions(), ObjectNode.class).toIterable().iterator(),
+                    BATCH_ITEMS, written::upsert, params.controller(), MAX_ATTEMPTS_PER_BATCH);
+            log.info("COPY of container {} (operation {}): {} items, {} writes, {} throttled", unit.getTableName(), unit.getOperationId(),
+                    result.getItemsWritten(), result.getOpsIssued(), result.getOpsThrottled());
+            return result.toWorkUnitResult();
+        }
+    }
+
+    private WorkUnitResult doSync(WorkUnit unit, DispatchParams params) {
+        CosmosDBConnectionConfig from = resolveConfig(unit.getSourceConnectionRef());
+        CosmosDBConnectionConfig to = resolveConfig(unit.getDestConnectionRef());
+        CosmosDBLiveSync sync = new CosmosDBLiveSync(() -> clientBuilder(from).buildAsyncClient(), from.getDatabase(),
+                () -> clientBuilder(to).buildAsyncClient(), to.getDatabase(), unit.getTableNames(), params);
+        if (unit.getType() == WorkUnitType.SYNC_START) {
+            sync.start();
+        } else {
+            sync.follow(unit.getType() == WorkUnitType.SYNC_CUTOVER);
+        }
+        return SYNCED;
+    }
+
     private WorkUnitResult doValidate(WorkUnit unit) throws IOException {
         CosmosDBConnectionConfig sourceConfig = resolveConfig(unit.getSourceConnectionRef());
         CosmosDBConnectionConfig destConfig = resolveConfig(unit.getDestConnectionRef());
@@ -148,15 +191,14 @@ public class CosmosDBConnector implements LaminarConnector {
                 .iterator(), objectMapper::writeValueAsBytes, controller);
     }
 
-    /** Cosmos partition-key paths such as "/id" are valid JSON Pointers. */
     WorkUnitResult importInto(CosmosContainer container, CosmosDBConnectionConfig config, WorkUnit unit, RateController controller)
             throws IOException {
         long itemCount = 0;
+        PartitionKeyDefinition partitionKey = new PartitionKeyDefinition().setPaths(List.of(config.getPartitionKeyPath()));
         try (DataInputStream export = staging().open(unit)) {
             for (Iterator<byte[]> items = Staging.values(export, controller); items.hasNext(); itemCount++) {
                 JsonNode item = objectMapper.readTree(items.next());
-                String partitionKeyValue = item.at(config.getPartitionKeyPath()).asText();
-                container.upsertItem(item, new PartitionKey(partitionKeyValue), new CosmosItemRequestOptions());
+                container.upsertItem(item, CosmosItems.partitionKey(item, partitionKey), new CosmosItemRequestOptions());
             }
         }
         return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS).opsCompleted((int) itemCount).build();
@@ -199,13 +241,17 @@ public class CosmosDBConnector implements LaminarConnector {
     }
 
     private CosmosClient buildClient(CosmosDBConnectionConfig config) {
+        return clientBuilder(config).buildClient();
+    }
+
+    private CosmosClientBuilder clientBuilder(CosmosDBConnectionConfig config) {
         lastUsedConfig = config;
         CosmosDBCredentials credentials = credentialResolver.resolve(config.getCredentialRef());
-        return new CosmosClientBuilder()
+        CosmosClientBuilder builder = new CosmosClientBuilder()
                 .endpoint(config.getEndpoint())
                 .key(credentials.getAccountKey())
-                .consistencyLevel(ConsistencyLevel.SESSION)
-                .buildClient();
+                .consistencyLevel(ConsistencyLevel.SESSION);
+        return config.isGatewayMode() ? builder.gatewayMode() : builder;
     }
 
     CosmosDBConnectionConfig resolveConfig(String connectionRef) {
@@ -215,6 +261,7 @@ public class CosmosDBConnector implements LaminarConnector {
         CosmosDBConnectionConfig.CosmosDBConnectionConfigBuilder builder = CosmosDBConnectionConfig.builder()
                 .endpoint(config.get("endpoint"))
                 .database(config.get("database"))
+                .gatewayMode(Boolean.parseBoolean(config.get("gatewayMode")))
                 .credentialRef(target.getCredentialRef());
         if (StringUtils.isNotBlank(partitionKeyPath)) {
             builder.partitionKeyPath(partitionKeyPath);

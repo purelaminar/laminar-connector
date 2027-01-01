@@ -15,6 +15,7 @@ import java.util.List;
 import com.azure.cosmos.CosmosContainer;
 import com.azure.cosmos.models.CosmosQueryRequestOptions;
 import com.azure.cosmos.models.PartitionKey;
+import com.azure.cosmos.models.PartitionKeyDefinition;
 import com.azure.cosmos.util.CosmosPagedIterable;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -29,7 +30,7 @@ import io.laminarplatform.connector.StagingBucket;
 import io.laminarplatform.connector.spi.TargetRegistry;
 import io.laminarplatform.connector.spi.WorkUnit;
 
-/** Cosmos DB has no emulator that runs here, so its containers are mocks; the bucket is real. */
+/** The containers are mocks; the bucket is real. */
 @Tag("testcontainers")
 @Testcontainers
 class CosmosDBExportImportTest {
@@ -50,12 +51,19 @@ class CosmosDBExportImportTest {
         assertThat(connector.exportFrom(holding(List.of(first, second).iterator()), unit, RateController.fixed(1)).getExportArn())
                 .isEqualTo("s3://staging/cosmosdb/op/orders.gz");
         CosmosContainer dest = mock(CosmosContainer.class);
-        assertThat(connector.importInto(dest, new CosmosDBConnectionConfig("endpoint", "db", "ref", "/id"), unit,
+        assertThat(connector.importInto(dest, new CosmosDBConnectionConfig("endpoint", "db", "ref", false, "/id"), unit,
                 RateController.fixed(1)).getOpsCompleted()).isEqualTo(2);
 
         verify(dest).upsertItem(eq(first), eq(new PartitionKey("1")), any());
         verify(dest).upsertItem(eq(second), eq(new PartitionKey("2")), any());
         verifyNoMoreInteractions(dest);
+    }
+
+    @Test
+    void aPartitionKeyKeepsItsType() throws Exception {
+        PartitionKeyDefinition definition = new PartitionKeyDefinition().setPaths(List.of("/n"));
+        assertThat(CosmosItems.partitionKey(json.readTree("{\"id\":\"1\",\"n\":5}"), definition)).isEqualTo(new PartitionKey(5.0));
+        assertThat(CosmosItems.partitionKey(json.readTree("{\"id\":\"1\",\"n\":\"5\"}"), definition)).isEqualTo(new PartitionKey("5"));
     }
 
     @Test
