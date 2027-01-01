@@ -1,6 +1,7 @@
 package io.laminarplatform.connector;
 
 import java.time.Duration;
+import java.util.function.Consumer;
 
 import lombok.Builder;
 import lombok.Value;
@@ -22,6 +23,9 @@ public class DispatchParams {
 
     /** COPY only: told as the copy's resume cursor advances. Null when nobody records it. */
     AdaptiveBatchPump.CursorListener cursorListener;
+
+    /** SYNC and SYNC_CUTOVER only: told about once a second how far the sync is. Null when nobody reads it. */
+    Consumer<SyncStatus> syncListener;
 
     /** The rateController, or one that stays at concurrency. */
     public RateController controller() {

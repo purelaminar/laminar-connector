@@ -10,19 +10,26 @@ import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 import io.laminarplatform.connector.CapabilityManifest;
 import io.laminarplatform.connector.CapabilitySet;
 import io.laminarplatform.connector.ConnectorRegistry;
 import io.laminarplatform.connector.CredentialResolver;
+import io.laminarplatform.connector.DispatchParams;
 import io.laminarplatform.connector.JdbcConnector;
 import io.laminarplatform.connector.JdbcCopy;
 import io.laminarplatform.connector.ProbeShape;
 import io.laminarplatform.connector.RemediationAction;
 import io.laminarplatform.connector.ReversibilityTier;
+import io.laminarplatform.connector.WorkUnitResult;
 import io.laminarplatform.connector.aws.AwsClientProvider;
+import io.laminarplatform.connector.spi.MigrationMode;
 import io.laminarplatform.connector.spi.Target;
 import io.laminarplatform.connector.spi.TargetRegistry;
+import io.laminarplatform.connector.spi.WorkUnit;
+import io.laminarplatform.connector.spi.WorkUnitOutcome;
+import io.laminarplatform.connector.spi.WorkUnitType;
 import io.laminarplatform.connector.subprocess.ConnectorOp;
 import org.apache.commons.lang3.ObjectUtils;
 import org.apache.commons.lang3.StringUtils;
@@ -37,7 +44,10 @@ public class PostgreSQLConnector extends JdbcConnector {
     static final JdbcCopy.Dialect DIALECT = new JdbcCopy.Dialect('"', 1_000,
             "SELECT GREATEST(c.reltuples, 0)::bigint, pg_total_relation_size(c.oid) FROM pg_class c"
                     + " WHERE c.relname = ? AND c.relkind IN ('r', 'p') AND pg_table_is_visible(c.oid) LIMIT 1",
-            " ON CONFLICT DO NOTHING");
+            " ON CONFLICT DO NOTHING", 0,
+            " OVERRIDING SYSTEM VALUE VALUES "); // else a GENERATED ALWAYS key cannot be copied
+
+    private static final WorkUnitResult SYNCED = WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS).build();
 
     private final TargetRegistry targetRegistry;
     private final CredentialResolver<PostgreSQLCredentials> credentialResolver;
@@ -61,7 +71,7 @@ public class PostgreSQLConnector extends JdbcConnector {
         return CapabilitySet.builder()
                 .supportsChecksum(true)
                 .supportsOutOfBandTelemetry(true)
-                .migrationModes(migrationModes())
+                .migrationModes(Stream.concat(migrationModes().stream(), Stream.of(MigrationMode.LIVE_SYNC)).toList())
                 .supportedProbeShapes(List.of(ProbeShape.READ_PROBE, ProbeShape.WRITE_PROBE))
                 .maxConcurrentOps(20)
                 .supportedRemediationActions(List.of(
@@ -92,10 +102,39 @@ public class PostgreSQLConnector extends JdbcConnector {
     }
 
     @Override
+    protected WorkUnitResult run(WorkUnit unit, DispatchParams params) throws SQLException {
+        return switch (unit.getType()) {
+            case SYNC_START -> {
+                liveSync(unit).start();
+                yield SYNCED;
+            }
+            case SYNC, SYNC_CUTOVER -> {
+                liveSync(unit).follow(params, unit.getType() == WorkUnitType.SYNC_CUTOVER);
+                yield SYNCED;
+            }
+            case SYNC_STOP -> {
+                liveSync(unit).stop();
+                yield SYNCED;
+            }
+            default -> super.run(unit, params);
+        };
+    }
+
+    private PostgreSQLLiveSync liveSync(WorkUnit unit) {
+        String source = unit.getSourceConnectionRef();
+        return new PostgreSQLLiveSync(unit.getOperationId(), unit.getTableNames(), connectionTo(source),
+                connectionTo(unit.getDestConnectionRef()), connectionTo(source, PostgreSQLLiveSync.REPLICATION));
+    }
+
+    @Override
     protected JdbcCopy.ConnectionFactory connectionTo(String connectionRef) {
+        return connectionTo(connectionRef, Map.of());
+    }
+
+    private JdbcCopy.ConnectionFactory connectionTo(String connectionRef, Map<String, String> driverProperties) {
         PostgreSQLConnectionConfig config = resolveConfig(connectionRef);
         PostgreSQLCredentials credentials = credentialResolver.resolve(config.getCredentialRef());
-        return () -> connect(config, credentials);
+        return () -> connect(config, credentials, driverProperties);
     }
 
     @Override
@@ -109,8 +148,10 @@ public class PostgreSQLConnector extends JdbcConnector {
     private static final Pattern SAFE_HOST = Pattern.compile("[A-Za-z0-9.:\\[\\]_-]+");
     private static final Set<String> SSL_MODES = Set.of("disable", "allow", "prefer", "require", "verify-ca", "verify-full");
 
-    private Connection connect(PostgreSQLConnectionConfig config, PostgreSQLCredentials credentials) throws SQLException {
+    private Connection connect(PostgreSQLConnectionConfig config, PostgreSQLCredentials credentials,
+            Map<String, String> driverProperties) throws SQLException {
         Properties props = new Properties();
+        props.putAll(driverProperties);
         props.setProperty("user", credentials.getUsername());
         props.setProperty("password", credentials.getPassword());
         props.setProperty("sslmode", config.getSslMode());

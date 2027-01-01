@@ -15,6 +15,7 @@ import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import io.laminarplatform.connector.CapabilityManifest;
 import io.laminarplatform.connector.CapabilitySet;
 import io.laminarplatform.connector.RateController.OpSample;
+import io.laminarplatform.connector.SyncStatus;
 import io.laminarplatform.connector.WorkUnitResult;
 import io.laminarplatform.connector.spi.Target;
 import io.laminarplatform.connector.spi.WorkUnit;
@@ -53,30 +54,34 @@ final class Messages {
     }
 
     record Event(OpSample sample, Described described, Cursor cursor, WorkUnitResult result, CapabilitySet capabilities,
-            CapabilityManifest manifest, String error) {
+            CapabilityManifest manifest, String error, SyncStatus sync) {
 
         static Event of(OpSample sample) {
-            return new Event(sample, null, null, null, null, null, null);
+            return new Event(sample, null, null, null, null, null, null, null);
         }
 
         static Event of(Described described) {
-            return new Event(null, described, null, null, null, null, null);
+            return new Event(null, described, null, null, null, null, null, null);
         }
 
         static Event of(Cursor cursor) {
-            return new Event(null, null, cursor, null, null, null, null);
+            return new Event(null, null, cursor, null, null, null, null, null);
+        }
+
+        static Event of(SyncStatus sync) {
+            return new Event(null, null, null, null, null, null, null, sync);
         }
 
         static Event of(WorkUnitResult result) {
-            return new Event(null, null, null, result, null, null, null);
+            return new Event(null, null, null, result, null, null, null, null);
         }
 
         static Event of(CapabilitySet capabilities, CapabilityManifest manifest) {
-            return new Event(null, null, null, null, capabilities, manifest, null);
+            return new Event(null, null, null, null, capabilities, manifest, null, null);
         }
 
         static Event error(Throwable error) {
-            return new Event(null, null, null, null, null, null, error.toString());
+            return new Event(null, null, null, null, null, null, error.toString(), null);
         }
     }
 }

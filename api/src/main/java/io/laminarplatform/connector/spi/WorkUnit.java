@@ -1,6 +1,7 @@
 package io.laminarplatform.connector.spi;
 
 import java.time.Instant;
+import java.util.List;
 
 import lombok.Builder;
 import lombok.Getter;
@@ -16,6 +17,8 @@ public class WorkUnit {
     private final String workUnitId;
     private final String operationId;
     private final String tableName;
+    /** Live sync only, in place of tableName: every table of the sync. */
+    private final List<String> tableNames;
     private final String partitionKey;
     private final WorkUnitType type;
     private final String idempotencyKey;

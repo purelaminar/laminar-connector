@@ -145,10 +145,10 @@ class PostgreSQLConnectorTest {
     }
 
     @Test
-    void withoutAStagingProviderItOffersItemCopyOnly() {
+    void withoutAStagingProviderItOffersNoExport() {
         PostgreSQLConnector copyOnly = new PostgreSQLConnector(targetRegistry, ref -> null, new ConnectorRegistry());
 
-        assertThat(copyOnly.declareCapabilities().getMigrationModes()).containsExactly(MigrationMode.ITEM_COPY);
+        assertThat(copyOnly.declareCapabilities().getMigrationModes()).containsExactly(MigrationMode.ITEM_COPY, MigrationMode.LIVE_SYNC);
         assertThat(copyOnly.execute(WorkUnit.builder().workUnitId("wu").operationId("op").tableName("orders")
                 .type(WorkUnitType.EXPORT).build(), DispatchParams.builder().concurrency(1).build()).getFailureReason())
                 .contains("EXPORT");

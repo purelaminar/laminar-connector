@@ -223,7 +223,7 @@ class IsolatedConnectorTest {
     @ValueSource(classes = {PostgreSQLConnector.class, MySQLConnector.class, MongoDBConnector.class, OracleConnector.class,
             CassandraConnector.class, RedisConnector.class})
     void theDatabaseConnectorsRunInAProcess(Class<?> type) {
-        assertThat(isolate(type, LIMITS).declareCapabilities().getMigrationModes()).containsExactly(MigrationMode.ITEM_COPY);
+        assertThat(isolate(type, LIMITS).declareCapabilities().getMigrationModes()).contains(MigrationMode.ITEM_COPY).doesNotContain(MigrationMode.EXPORT_IMPORT);
     }
 
     @Test

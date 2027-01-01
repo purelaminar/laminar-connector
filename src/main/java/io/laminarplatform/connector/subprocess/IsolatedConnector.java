@@ -65,7 +65,7 @@ public final class IsolatedConnector implements LaminarConnector {
 
     /**
      * maxHeap is a java -Xmx value, for each process. A process is killed when it has not finished or reported a
-     * batch within firstProgress, or nextProgress after a report. Only a copy can report, so firstProgress is all the
+     * batch within firstProgress, or nextProgress after a report. Only a copy or a sync can report, so firstProgress is all the
      * time that a validation has. sandbox leaves the process no files but Java's, its own code
      * and an empty directory; where that cannot be done, nothing is run. wrapper is put in front of the whole
      * command, for example nice or systemd-run with their options; it must pass on stdin and stdout. One that
@@ -216,7 +216,7 @@ public final class IsolatedConnector implements LaminarConnector {
                 if (event.result() != null || event.capabilities() != null || event.error() != null) {
                     return event;
                 }
-                if (event.sample() != null || event.cursor() != null) {
+                if (event.sample() != null || event.cursor() != null || event.sync() != null) {
                     watch.progress(limits.nextProgress());
                 }
                 report(event, params);
@@ -311,6 +311,8 @@ public final class IsolatedConnector implements LaminarConnector {
             params.getRateController().onSourceDescribed(event.described().itemCount(), event.described().sizeBytes());
         } else if (event.cursor() != null && params.getCursorListener() != null) {
             params.getCursorListener().advanced(event.cursor().cursor(), event.cursor().itemsCovered());
+        } else if (event.sync() != null && params.getSyncListener() != null) {
+            params.getSyncListener().accept(event.sync());
         }
     }
 
