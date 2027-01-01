@@ -32,6 +32,7 @@ import com.datastax.oss.driver.api.core.CqlSession;
 import com.datastax.oss.driver.api.core.CqlSessionBuilder;
 import com.datastax.oss.driver.api.core.DefaultConsistencyLevel;
 import com.datastax.oss.driver.api.core.DriverTimeoutException;
+import com.datastax.oss.driver.api.core.NodeUnavailableException;
 import com.datastax.oss.driver.api.core.connection.BusyConnectionException;
 import com.datastax.oss.driver.api.core.cql.BoundStatementBuilder;
 import com.datastax.oss.driver.api.core.cql.PreparedStatement;
@@ -443,7 +444,8 @@ public class CassandraConnector implements LaminarConnector {
         }
         return error instanceof OverloadedException || error instanceof WriteTimeoutException
                 || error instanceof UnavailableException || error instanceof DriverTimeoutException
-                || error instanceof BusyConnectionException;
+                || error instanceof BusyConnectionException
+                || error instanceof NodeUnavailableException; // also when a connection has too many requests under way
     }
 
     static void requireCopyable(TableMetadata source, TableMetadata dest) {

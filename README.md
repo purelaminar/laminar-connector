@@ -149,7 +149,7 @@ tables: the cutover needs at least two passes while writes are stopped. On a lap
 - **Refused:** tables with counters or static columns.
 - **Write times and expiry are kept,** except in collections that are not frozen: these get the time of the sync, and do not expire.
 - After a column is added on the source, add it on the destination and the sync goes on. `TRUNCATE` and `DELETE` are followed.
-- Tested with one node of Cassandra 4.1, not with a cluster, Amazon Keyspaces or ScyllaDB.
+- Tested with one node of Cassandra 4.1 and 5.0, not with a cluster, Amazon Keyspaces or ScyllaDB.
 
 ## Validation
 
