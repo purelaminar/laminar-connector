@@ -42,6 +42,10 @@ public class TargetRegistry {
         return register(target);
     }
 
+    protected void remove(String targetId) {
+        targets.remove(targetId);
+    }
+
     public Optional<Target> find(String targetId) {
         return Optional.ofNullable(targets.get(targetId)).filter(t -> isOwnedBy(t, currentTenantId.get()));
     }

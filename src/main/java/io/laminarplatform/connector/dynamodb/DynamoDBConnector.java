@@ -1,5 +1,6 @@
 package io.laminarplatform.connector.dynamodb;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Base64;
 import java.util.Comparator;
@@ -9,6 +10,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
@@ -166,15 +168,15 @@ public class DynamoDBConnector implements LaminarConnector {
     private WorkUnitResult doExport(WorkUnit unit, DispatchParams params) {
         DynamoDbClient client = sourceClient(unit);
         String tableArn = describeTable(client, unit).tableArn();
-        ExportDescription export = client.exportTableToPointInTime(b -> b.tableArn(tableArn)
+        ExportDescription export = client.exportTableToPointInTime(b -> b.tableArn(tableArn).clientToken(jobToken(unit))
                 .s3Bucket(awsClientProvider.getStagingBucket()).s3BucketOwner(bucketOwner(unit.getSourceConnectionRef()))
                 .s3Prefix(s3Prefix(unit)).exportType(ExportType.FULL_EXPORT).exportFormat(ExportFormat.DYNAMODB_JSON))
                 .exportDescription();
         String arn = export.exportArn();
-        while (export.exportStatus() == ExportStatus.IN_PROGRESS) {
+        do {
             pause(params.controller(), "export " + arn);
             export = client.describeExport(b -> b.exportArn(arn)).exportDescription();
-        }
+        } while (export.exportStatus() == ExportStatus.IN_PROGRESS);
         if (export.exportStatus() != ExportStatus.COMPLETED) {
             return failed("Export " + export.exportStatusAsString() + ": " + export.failureCode() + " " + export.failureMessage());
         }
@@ -194,20 +196,19 @@ public class DynamoDBConnector implements LaminarConnector {
                 .indexName(index.indexName()).keySchema(index.keySchema()).projection(index.projection()).build()).toList();
         DynamoDbClient client = destClient(unit);
         String data = exportedData(unit);
-        ImportTableDescription started = client.importTable(b -> b
+        String arn = client.importTable(b -> b.clientToken(jobToken(unit))
                 .s3BucketSource(s -> s.s3Bucket(awsClientProvider.getStagingBucket())
                         .s3BucketOwner(bucketOwner(unit.getDestConnectionRef())).s3KeyPrefix(data))
                 .inputFormat(InputFormat.DYNAMODB_JSON).inputCompressionType(InputCompressionType.GZIP)
                 .tableCreationParameters(table -> table.tableName(unit.getTableName())
                         .attributeDefinitions(source.attributeDefinitions()).keySchema(source.keySchema())
                         .globalSecondaryIndexes(indexes.isEmpty() ? null : indexes)
-                        .billingMode(BillingMode.PAY_PER_REQUEST))).importTableDescription();
-        String arn = started.importArn();
-        ImportTableDescription current = started;
-        while (current.importStatus() == ImportStatus.IN_PROGRESS || current.importStatus() == ImportStatus.CANCELLING) {
+                        .billingMode(BillingMode.PAY_PER_REQUEST))).importTableDescription().importArn();
+        ImportTableDescription current;
+        do {
             pause(params.controller(), "import " + arn);
             current = client.describeImport(b -> b.importArn(arn)).importTableDescription();
-        }
+        } while (current.importStatus() == ImportStatus.IN_PROGRESS || current.importStatus() == ImportStatus.CANCELLING);
         if (current.importStatus() != ImportStatus.COMPLETED) {
             return failed("Import " + current.importStatusAsString() + ": " + current.failureCode() + " " + current.failureMessage());
         }
@@ -217,6 +218,16 @@ public class DynamoDBConnector implements LaminarConnector {
                     + current.cloudWatchLogGroupArn());
         }
         return WorkUnitResult.builder().outcome(WorkUnitOutcome.SUCCESS).jobId(Optional.of(arn)).build();
+    }
+
+    /**
+     * The same for a table every time its operation runs it, so AWS hands a restarted server the job that is already
+     * running instead of starting a second one.
+     * shortcut: AWS forgets a token after 8 hours, and then an import finds its table already there and fails; keep the
+     * job's ARN with the work unit when a server may be down that long.
+     */
+    private static String jobToken(WorkUnit unit) {
+        return UUID.nameUUIDFromBytes((unit.getOperationId() + "/" + unit.getTableName()).getBytes(StandardCharsets.UTF_8)).toString();
     }
 
     private static WorkUnitResult failed(String reason) {
