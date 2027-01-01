@@ -11,6 +11,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -64,6 +66,9 @@ class PostgreSQLLiveSyncTest {
             """;
     private static final CredentialResolver<PostgreSQLCredentials> LOGIN = ref -> new PostgreSQLCredentials("sync", "pw");
 
+    /** Not the common pool: on 4 cores the three writers take all of it, and no sync would start. */
+    private static final Executor THREADS = Executors.newCachedThreadPool();
+
     private final TargetRegistry targets = new TargetRegistry();
     private final AtomicReference<SyncStatus> status = new AtomicReference<>();
     private LaminarConnector connector;
@@ -107,13 +112,13 @@ class PostgreSQLLiveSyncTest {
         for (int i = 0; i < 4; i++) { // killed without notice each time
             AtomicBoolean cancelled = new AtomicBoolean();
             CompletableFuture<WorkUnitResult> syncing = CompletableFuture.supplyAsync(
-                    () -> isolated.execute(unit(WorkUnitType.SYNC).build(), params(cancelled)));
+                    () -> isolated.execute(unit(WorkUnitType.SYNC).build(), params(cancelled)), THREADS);
             Thread.sleep(2500);
             cancelled.set(true);
             assertThat(syncing.get().getFailureReason()).isEqualTo("Cancelled");
         }
         AtomicBoolean cancelled = new AtomicBoolean();
-        CompletableFuture<WorkUnitResult> syncing = CompletableFuture.supplyAsync(() -> sync(connector, WorkUnitType.SYNC, cancelled));
+        CompletableFuture<WorkUnitResult> syncing = CompletableFuture.supplyAsync(() -> sync(connector, WorkUnitType.SYNC, cancelled), THREADS);
         Thread.sleep(1500);
         run("postgres", "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND (application_name"
                 + " <> 'writer' AND datname IN ('src', 'dst'))");
@@ -125,7 +130,7 @@ class PostgreSQLLiveSyncTest {
 
         AtomicBoolean finished = new AtomicBoolean();
         status.set(null);
-        syncing = CompletableFuture.supplyAsync(() -> sync(connector, WorkUnitType.SYNC, finished));
+        syncing = CompletableFuture.supplyAsync(() -> sync(connector, WorkUnitType.SYNC, finished), THREADS);
         writing.set(false);
         for (CompletableFuture<Void> writer : writers) {
             writer.get();
@@ -158,7 +163,7 @@ class PostgreSQLLiveSyncTest {
                 sql.execute("SET application_name = 'writer'");
                 connection.setAutoCommit(false);
                 for (int i = 0; writing.get(); i++) {
-                    Thread.sleep(2); // at full speed they can write faster than a sync applies, which then never ends
+                    Thread.sleep(2); // so that the sync keeps up on a slow machine
                     int a = 1 + random.nextInt(2000);
                     int b = 1 + random.nextInt(2000);
                     try {
@@ -194,7 +199,7 @@ class PostgreSQLLiveSyncTest {
             } catch (SQLException | InterruptedException e) {
                 throw new IllegalStateException(e);
             }
-        });
+        }, THREADS);
     }
 
     @Test
