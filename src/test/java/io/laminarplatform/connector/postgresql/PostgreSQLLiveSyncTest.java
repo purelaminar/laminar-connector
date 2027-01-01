@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -18,6 +19,7 @@ import org.awaitility.Awaitility;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
 import org.testcontainers.junit.jupiter.Container;
@@ -39,6 +41,7 @@ import io.laminarplatform.connector.subprocess.IsolatedConnector;
 /** Source and destination are two databases on one server. */
 @Tag("testcontainers")
 @Testcontainers
+@Timeout(value = 5, unit = TimeUnit.MINUTES)
 class PostgreSQLLiveSyncTest {
 
     @Container
@@ -155,6 +158,7 @@ class PostgreSQLLiveSyncTest {
                 sql.execute("SET application_name = 'writer'");
                 connection.setAutoCommit(false);
                 for (int i = 0; writing.get(); i++) {
+                    Thread.sleep(2); // at full speed they can write faster than a sync applies, which then never ends
                     int a = 1 + random.nextInt(2000);
                     int b = 1 + random.nextInt(2000);
                     try {
@@ -187,7 +191,7 @@ class PostgreSQLLiveSyncTest {
                         connection.rollback();
                     }
                 }
-            } catch (SQLException e) {
+            } catch (SQLException | InterruptedException e) {
                 throw new IllegalStateException(e);
             }
         });
