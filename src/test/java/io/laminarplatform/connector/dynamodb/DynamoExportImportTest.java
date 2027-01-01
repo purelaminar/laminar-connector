@@ -181,6 +181,25 @@ class DynamoExportImportTest {
                 .satisfies(index -> assertThat(index.indexName()).isEqualTo("by-day"));
     }
 
+    /** With the same token, AWS answers with the job it already has. */
+    @Test
+    void aTableRunAgainAfterARestartAsksForTheSameJobs() {
+        exportBecomes(ExportStatus.COMPLETED, ExportStatus.COMPLETED, ExportStatus.COMPLETED);
+        run(WorkUnitType.EXPORT);
+        String export = exportRequest.clientToken();
+        run(WorkUnitType.EXPORT);
+        assertThat(exportRequest.clientToken()).isNotBlank().isEqualTo(export);
+
+        importBecomes(0, ImportStatus.COMPLETED, ImportStatus.COMPLETED);
+        run(WorkUnitType.IMPORT);
+        String imported = importRequest.clientToken();
+        run(WorkUnitType.IMPORT);
+        assertThat(importRequest.clientToken()).isNotBlank().isEqualTo(imported);
+        connector.execute(WorkUnit.builder().operationId("op").tableName("customers").type(WorkUnitType.EXPORT)
+                .sourceConnectionRef("src").destConnectionRef("dst").build(), DispatchParams.builder().concurrency(1).build());
+        assertThat(exportRequest.clientToken()).as("another table is another job").isNotEqualTo(export);
+    }
+
     @Test
     void anImportThatFailedOrSkippedItemsIsNotASuccess() {
         importBecomes(3, ImportStatus.COMPLETED);
